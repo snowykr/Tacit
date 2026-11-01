@@ -46,6 +46,7 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     BOOL _ignoreRangedInsertText;
     BOOL _wrongActualRange;
     BOOL _partialDocumentReads;
+    BOOL _plainMarkedTextSelectsWholeString;
     BOOL _insideInsertCallback;
     BOOL _insideMarkedTextCallback;
     void (^_insertTextCallback)(void);
@@ -185,6 +186,10 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 
 - (void)setPartialDocumentReads:(BOOL)partial {
     _partialDocumentReads = partial;
+}
+
+- (void)setPlainMarkedTextSelectsWholeString:(BOOL)enabled {
+    _plainMarkedTextSelectsWholeString = enabled;
 }
 
 - (void)setSelection:(NSRange)selection {
@@ -347,6 +352,9 @@ static void ValidateRange(NSRange range, NSUInteger length) {
         (mark.location != NSNotFound ? mark : self.nativeSelection);
     ValidateRange(target, self.documentText.length);
     ValidateRange(selectionRange, text.length);
+    if (_plainMarkedTextSelectsWholeString && [value isKindOfClass:[NSString class]]) {
+        selectionRange = NSMakeRange(0, text.length);
+    }
     if (_textView != nil) {
         [_textView setMarkedText:value selectedRange:selectionRange replacementRange:replacementRange];
     } else {

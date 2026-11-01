@@ -15,6 +15,7 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+- macOS composition now uses explicit underline attributes so IMK preserves the requested end caret instead of selecting the whole word. A separate IMK range mismatch still blocks recent-word reconversion in live validation; see the [warning](docs/en/troubleshooting.md#q-why-wont-an-earlier-macos-word-reopen-or-why-did-its-history-disappear).
 - Digits now supply their context to the following word, including after another word, so units such as `10cm` and `10fps` keep their Latin reading. Deleting an owned suffix preserves its numeric origin, while context changes and internal word splits prevent that origin from leaking to unrelated text.
 - Explicit language corrections on unchanged input and context now learn against the reading actually shown. Hidden final scoring no longer prevents those corrections from being learned or treats a return to the original reading as a new correction. Existing scoring after editing a forced word and ordinary confirmation behavior are preserved.
 

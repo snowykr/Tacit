@@ -333,7 +333,7 @@ class TacitController: IMKInputController {
         deferredCommit = false
         composition.reset()
         if edit == "mark" {
-            input.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
+            input.setMarkedText(markedText(text), selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
         } else {
             historicalOpen = false
             input.insertText(text, replacementRange: range)
@@ -351,6 +351,12 @@ class TacitController: IMKInputController {
             return historical("confirm", input)
         }
         return .applied
+    }
+
+    /// Plain NSString marks receive IMK's default selected whole-string highlight.
+    /// Explicit underline attributes retain the requested collapsed caret across IPC.
+    private func markedText(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
     }
 
     /// Ordinary M/I/B stays separate: it is never a historical replacement fallback.
@@ -385,7 +391,7 @@ class TacitController: IMKInputController {
                 }
                 guard current(token) else { return consumed }
                 composition.mark(text, at: start)
-                input.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: noRange)
+                input.setMarkedText(markedText(text), selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: noRange)
             case "B": deleting = Int(text) ?? 0
             case "I":
                 var range = noRange

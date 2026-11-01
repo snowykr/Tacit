@@ -41,6 +41,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setWrongActualRange:(BOOL)wrong NS_SWIFT_NAME(setWrongActualRange(_:));
 /// Returns one fewer UTF-16 unit for nonempty reads, with that shortened actualRange.
 - (void)setPartialDocumentReads:(BOOL)partial NS_SWIFT_NAME(setPartialDocumentReads(_:));
+/// Reproduces the live IMK bridge's default whole-string selection for plain marks.
+/// Attributed marks retain their explicit selection range.
+- (void)setPlainMarkedTextSelectsWholeString:(BOOL)enabled NS_SWIFT_NAME(setPlainMarkedTextSelectsWholeString(_:));
 /// Complete IMK document read contract. In conforming modes, unavailable/invalid
 /// reads return nil and {NSNotFound, NSNotFound}. Substring counters include
 /// stringFromRange calls. length is unavailable when coordinates/access are off.

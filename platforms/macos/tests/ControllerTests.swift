@@ -34,6 +34,7 @@ struct ControllerTests {
             ("historical_secure_reentrancy", testHistoricalSecureAndReentrancy),
             ("historical_isolation", testHistoricalControllerIsolation),
             ("historical_textview", testDisposableTextViewReconversion),
+            ("historical_imk_selection", testIMKMarkedSelectionPreservesCancelAndConfirm),
             ("read_reentrancy", testOrdinaryReadReentrancy),
             ("replacement_read_reentrancy", testReplacementReadReentrancy),
             ("historical_read_reentrancy", testHistoricalReadReentrancy),
@@ -463,6 +464,20 @@ struct ControllerTests {
         precondition(client.documentText == "앞😀 dkssud hello ")
         precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: client.documentText.utf16.count))
         expectRange(client.selectedRange(), NSRange(location: start + 6, length: 0), "NSTextView confirms before untouched suffix")
+    }
+
+    private static func testIMKMarkedSelectionPreservesCancelAndConfirm() {
+        let (client, controller, start) = historicalFixture(textView: true)
+        client.setPlainMarkedTextSelectsWholeString(true)
+        openHistorical(client, controller, start)
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 안녕 hello ", "Esc must cancel the acknowledged native mark, never pass through as document text")
+        expectRange(client.selectedRange(), NSRange(location: 6, length: 0), "cancel must restore the original UTF-16 caret")
+        client.setSelection(NSRange(location: 5, length: 0))
+        openHistorical(client, controller, 4)
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 dkssud hello ")
+        expectRange(client.selectedRange(), NSRange(location: 10, length: 0), "confirm must end before the unchanged delimiter/suffix")
     }
 
     /// Schedule the existing one-shot fixture callback at a particular external getter.
