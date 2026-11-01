@@ -47,6 +47,9 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     BOOL _wrongActualRange;
     BOOL _partialDocumentReads;
     BOOL _plainMarkedTextSelectsWholeString;
+    BOOL _offsetActiveProxyMarkedRange;
+    BOOL _misplaceRangedMarkedText;
+    BOOL _wrongMarkedTextSelection;
     BOOL _insideInsertCallback;
     BOOL _insideMarkedTextCallback;
     void (^_insertTextCallback)(void);
@@ -192,6 +195,18 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     _plainMarkedTextSelectsWholeString = enabled;
 }
 
+- (void)setOffsetActiveProxyMarkedRange:(BOOL)enabled {
+    _offsetActiveProxyMarkedRange = enabled;
+}
+
+- (void)setMisplaceRangedMarkedText:(BOOL)enabled {
+    _misplaceRangedMarkedText = enabled;
+}
+
+- (void)setWrongMarkedTextSelection:(BOOL)enabled {
+    _wrongMarkedTextSelection = enabled;
+}
+
 - (void)setSelection:(NSRange)selection {
     ValidateRange(selection, self.documentText.length);
     if (_textView != nil) {
@@ -267,7 +282,11 @@ static void ValidateRange(NSRange range, NSUInteger length) {
         return RecordingNoRange();
     }
     if (_textView != nil) {
-        return _textView.markedRange;
+        NSRange mark = _textView.markedRange;
+        if (_offsetActiveProxyMarkedRange && mark.location != NSNotFound && mark.length > 0) {
+            mark.location += 1;
+        }
+        return mark;
     }
     if (_nativeMarkedRange.location == NSNotFound) {
         return RecordingNoRange();
@@ -352,6 +371,11 @@ static void ValidateRange(NSRange range, NSUInteger length) {
         (mark.location != NSNotFound ? mark : self.nativeSelection);
     ValidateRange(target, self.documentText.length);
     ValidateRange(selectionRange, text.length);
+    if (_misplaceRangedMarkedText && replacementRange.location != NSNotFound) {
+        target.location += 1;
+        ValidateRange(target, self.documentText.length);
+        replacementRange = target;
+    }
     if (_plainMarkedTextSelectsWholeString && [value isKindOfClass:[NSString class]]) {
         selectionRange = NSMakeRange(0, text.length);
     }
@@ -361,6 +385,9 @@ static void ValidateRange(NSRange range, NSUInteger length) {
         [_text replaceCharactersInRange:target withString:text];
         _nativeMarkedRange = text.length == 0 ? RecordingNoRange() : NSMakeRange(target.location, text.length);
         _nativeSelection = NSMakeRange(target.location + selectionRange.location, selectionRange.length);
+    }
+    if (_wrongMarkedTextSelection) {
+        [self setSelection:self.nativeMarkedRange];
     }
     if (_markedTextCallback != nil && !_insideMarkedTextCallback) {
         _insideMarkedTextCallback = YES;

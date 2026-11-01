@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(nonatomic, copy, readonly) NSString *documentText;
 @property(nonatomic, readonly) NSRange nativeMarkedRange;
+@property(nonatomic, readonly) NSRange nativeSelection;
 @property(nonatomic, readonly) NSUInteger selectionReadCount;
 @property(nonatomic, readonly) NSUInteger markedRangeReadCount;
 @property(nonatomic, readonly) NSUInteger substringReadCount;
@@ -44,6 +45,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// Reproduces the live IMK bridge's default whole-string selection for plain marks.
 /// Attributed marks retain their explicit selection range.
 - (void)setPlainMarkedTextSelectsWholeString:(BOOL)enabled NS_SWIFT_NAME(setPlainMarkedTextSelectsWholeString(_:));
+/// Offsets only an active NSTextView mark's proxy echo by +1 UTF-16 unit.
+/// The real native mark, document, selection, reads and mutations are unchanged.
+/// Inactive marks and the default ordinary fixture are unaffected. Defaults to NO.
+- (void)setOffsetActiveProxyMarkedRange:(BOOL)enabled NS_SWIFT_NAME(setOffsetActiveProxyMarkedRange(_:));
+/// Moves an explicit marked-text replacement target by +1 in the actual host.
+/// Unlike the proxy echo toggle, this changes real text/mark/caret. Defaults to NO.
+- (void)setMisplaceRangedMarkedText:(BOOL)enabled NS_SWIFT_NAME(setMisplaceRangedMarkedText(_:));
+/// Selects the entire actual mark after marking, independently of proxy echoes.
+/// Used with a nonempty mark to violate the requested collapsed caret. Defaults to NO.
+- (void)setWrongMarkedTextSelection:(BOOL)enabled NS_SWIFT_NAME(setWrongMarkedTextSelection(_:));
 /// Complete IMK document read contract. In conforming modes, unavailable/invalid
 /// reads return nil and {NSNotFound, NSNotFound}. Substring counters include
 /// stringFromRange calls. length is unavailable when coordinates/access are off.

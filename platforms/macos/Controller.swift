@@ -32,6 +32,7 @@ class TacitController: IMKInputController {
     private var applying = false
     private var deferredCommit = false
     private var historicalOpen = false
+    private var historicalOwnership: HistoricalOwnership?
     private var boundaryPending = false
 
     deinit {
@@ -41,6 +42,22 @@ class TacitController: IMKInputController {
     private struct Session {
         let owner: ObjectIdentifier
         let generation: UInt64
+    }
+
+    private struct PendingHistoricalEdit {
+        let session: Session
+        let id: String
+        let range: NSRange
+        let text: String
+        let before: RecentSnapshot
+    }
+
+    private struct HistoricalOwnership {
+        let session: Session
+        let id: String
+        let range: NSRange
+        let text: String
+        let snapshot: RecentSnapshot
     }
 
     private func session(_ input: IMKTextInput) -> Session? {
@@ -224,6 +241,7 @@ class TacitController: IMKInputController {
     }
 
     private func invalidateHistory() {
+        historicalOwnership = nil
         historicalOpen = false
         boundaryPending = false
         _ = recent(["type": "invalidate"])
@@ -233,6 +251,7 @@ class TacitController: IMKInputController {
     private func discard() {
         generation &+= 1
         composition.reset()
+        historicalOwnership = nil
         historicalOpen = false
         boundaryPending = false
         deferredCommit = false
@@ -240,18 +259,37 @@ class TacitController: IMKInputController {
         if let ime = ime { ts_discard(ime) }
     }
 
-    private func snapshot(_ input: IMKTextInput, _ token: Session) -> RecentSnapshot? {
+    private func snapshot(_ input: IMKTextInput, _ token: Session,
+                          ignoringMark: Bool = false) -> RecentSnapshot? {
         guard hasAccess(input, token) == true, current(token) else { return nil }
         let length = input.length()
         guard current(token) else { return nil }
         let selected = input.selectedRange()
         guard current(token) else { return nil }
-        let marked = input.markedRange()
+        // Only an issued historical mark may bypass the unreliable proxy echo.
+        // Final insertion and pre-opening snapshots always observe the raw mark.
+        let marked = ignoringMark ? noRange : input.markedRange()
         guard current(token) else { return nil }
         let result = RecentSnapshot.read(documentLength: length, selected: selected, marked: marked) {
             input.string(from: $0, actualRange: &$1)
         }
         return current(token) ? result : nil
+    }
+
+    private func historicalSnapshot(_ input: IMKTextInput, _ token: Session) -> RecentSnapshot? {
+        guard historicalOpen else {
+            guard historicalOwnership == nil else { return nil }
+            return snapshot(input, token)
+        }
+        guard let owned = historicalOwnership,
+              owned.session.owner == token.owner, owned.session.generation == token.generation,
+              owned.snapshot.marked == RecentRange(owned.range),
+              owned.range.length == owned.text.utf16.count,
+              let observed = snapshot(input, token, ignoringMark: true), current(token),
+              owned.snapshot.validatesReplacement(of: owned.range, with: owned.text, after: observed) else { return nil }
+        // Same absolute word, caret, length and common outside context as the accepted
+        // receipt. Document-window shifts retain their actual origins; no rebasing.
+        return observed.withOwnedMark(owned.range)
     }
 
     /// No length query on capture: the core supplies the exact word/boundary range.
@@ -305,7 +343,7 @@ class TacitController: IMKInputController {
     private func historical(_ action: String, _ input: IMKTextInput) -> HistoricalResult {
         let wasOpen = historicalOpen
         guard let token = session(input), current(token) else { return wasOpen ? .failed : .none }
-        guard let before = snapshot(input, token), current(token) else {
+        guard let before = historicalSnapshot(input, token), current(token) else {
             discard(token)
             return wasOpen ? .failed : .none
         }
@@ -326,27 +364,51 @@ class TacitController: IMKInputController {
               (edit == "mark" || edit == "insert"), text.utf16.count <= 1024,
               range.location <= before.documentLength,
               range.length <= before.documentLength - range.location,
+              text.utf16.count < NSNotFound - range.location,
               proposal.caret == range.location + text.utf16.count,
-              snapshot(input, token) == before, current(token) else { discard(token); return .failed }
-        // The proposal is taken before the client callback; no engine lock spans native calls.
+              let checked = historicalSnapshot(input, token), current(token),
+              checked.documentLength == before.documentLength,
+              checked.selected == before.selected, checked.marked == before.marked,
+              checked.start == before.start, checked.text.utf16.elementsEqual(before.text.utf16) else {
+            discard(token); return .failed
+        }
+        // Take ownership before callbacks. A pending proposal is not an acknowledged
+        // composition and cannot authorize a nested edit or survive a generation change.
+        let pending = PendingHistoricalEdit(session: token, id: id, range: range, text: text, before: before)
+        historicalOwnership = nil
         applying = true
         deferredCommit = false
         composition.reset()
         if edit == "mark" {
-            input.setMarkedText(markedText(text), selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
+            input.setMarkedText(markedText(pending.text), selectionRange: NSRange(location: pending.text.utf16.count, length: 0), replacementRange: pending.range)
         } else {
             historicalOpen = false
-            input.insertText(text, replacementRange: range)
+            input.insertText(pending.text, replacementRange: pending.range)
         }
-        guard current(token) else { return .failed }
-        let after = snapshot(input, token)
-        guard current(token) else { return .failed }
-        let ack = recent(["type": "ack", "id": id, "snapshot": after.map { $0.json as Any } ?? NSNull()])
+        guard current(pending.session) else { return .failed }
+        let observed = snapshot(input, token, ignoringMark: edit == "mark")
+        guard current(pending.session) else { return .failed }
+        let after: RecentSnapshot?
+        let issued = NSRange(location: pending.range.location, length: pending.text.utf16.count)
+        if let observed = observed,
+           pending.before.validatesReplacement(of: pending.range, with: pending.text, after: observed) {
+            // Substitute only after authoritative text/caret/length/outside verification.
+            // Insert settlement still requires independently observed raw-mark absence.
+            after = edit == "mark" ? observed.withOwnedMark(issued) : (observed.marked == nil ? observed : nil)
+        } else {
+            after = nil
+        }
+        let ack = recent(["type": "ack", "id": pending.id, "snapshot": after.map { $0.json as Any } ?? NSNull()])
+        guard current(pending.session) else { return .failed }
         let commit = deferredCommit
         deferredCommit = false
         applying = false
-        guard ack?.status == "accepted" else { discard(token); return .failed }
+        guard ack?.status == "accepted", let after = after else { discard(token); return .failed }
         historicalOpen = edit == "mark"
+        if historicalOpen {
+            historicalOwnership = HistoricalOwnership(session: pending.session, id: pending.id,
+                                                      range: issued, text: pending.text, snapshot: after)
+        }
         if commit && historicalOpen {
             return historical("confirm", input)
         }

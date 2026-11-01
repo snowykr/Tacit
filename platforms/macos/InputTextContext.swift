@@ -142,6 +142,65 @@ struct RecentSnapshot: Equatable {
          "selected": selected.json, "marked": marked.map { $0.json as Any } ?? NSNull()]
     }
 
+    /// Validate the issued word replacement before attaching any logical owned mark.
+    /// Only the common bounded outside context is observable; never infer an origin.
+    func validatesReplacement(of range: NSRange, with replacement: String,
+                              after: RecentSnapshot) -> Bool {
+        let length = replacement.utf16.count
+        guard let _ = RecentRange(range), range.length > 0, length > 0, length <= 1024,
+              range.location <= documentLength,
+              range.length <= documentLength - range.location else { return false }
+        let (expectedLength, lengthOverflow) = (documentLength - range.length).addingReportingOverflow(length)
+        let (caret, caretOverflow) = range.location.addingReportingOverflow(length)
+        guard !lengthOverflow, !caretOverflow, expectedLength < NSNotFound, caret < NSNotFound,
+              after.documentLength == expectedLength,
+              after.selected.native == NSRange(location: caret, length: 0) else { return false }
+        let beforeUnits = Array(text.utf16)
+        let afterUnits = Array(after.text.utf16)
+        func slice(_ units: [UInt16], start: Int, range: NSRange) -> ArraySlice<UInt16>? {
+            guard let _ = RecentRange(range), range.location >= start else { return nil }
+            let a = range.location - start
+            guard a <= units.count, range.length <= units.count - a else { return nil }
+            let b = a + range.length
+            guard (a == units.count || !(0xDC00...0xDFFF).contains(units[a])),
+                  (b == units.count || !(0xDC00...0xDFFF).contains(units[b])) else { return nil }
+            return units[a..<b]
+        }
+        let result = NSRange(location: range.location, length: length)
+        guard let actualWord = slice(afterUnits, start: after.start, range: result),
+              actualWord.elementsEqual(replacement.utf16) else { return false }
+        let prefixStart = max(start, after.start)
+        guard prefixStart <= range.location else { return false }
+        let prefix = NSRange(location: prefixStart, length: range.location - prefixStart)
+        let (beforeEnd, beforeOverflow) = start.addingReportingOverflow(beforeUnits.count)
+        let (afterEnd, afterOverflow) = after.start.addingReportingOverflow(afterUnits.count)
+        let delta = length - range.length
+        let (translatedEnd, translationOverflow) = afterEnd.subtractingReportingOverflow(delta)
+        guard !beforeOverflow, !afterOverflow, !translationOverflow else { return false }
+        let oldEnd = NSMaxRange(range)
+        let suffixEnd = min(beforeEnd, translatedEnd)
+        guard suffixEnd >= oldEnd else { return false }
+        let suffix = NSRange(location: oldEnd, length: suffixEnd - oldEnd)
+        let translated = NSRange(location: caret, length: suffix.length)
+        guard let beforePrefix = slice(beforeUnits, start: start, range: prefix),
+              let afterPrefix = slice(afterUnits, start: after.start, range: prefix),
+              beforePrefix.elementsEqual(afterPrefix),
+              let beforeSuffix = slice(beforeUnits, start: start, range: suffix),
+              let afterSuffix = slice(afterUnits, start: after.start, range: translated),
+              beforeSuffix.elementsEqual(afterSuffix) else { return false }
+        return (range.location == 0 || prefix.length > 0) &&
+            (oldEnd == documentLength || suffix.length > 0)
+    }
+
+    /// This is a verified controller-owned logical composition, not a proxy mark echo.
+    func withOwnedMark(_ range: NSRange) -> RecentSnapshot? {
+        guard let mark = RecentRange(range), range.length > 0,
+              range.location <= documentLength,
+              range.length <= documentLength - range.location else { return nil }
+        return RecentSnapshot(documentLength: documentLength, start: start, text: text,
+                              selected: selected, marked: mark)
+    }
+
     /// Accept only exact reads, or the single-unit expansion required at surrogate edges.
     /// Never reinterpret a partial read as the requested document window.
     static func read(documentLength: Int, selected: NSRange, marked: NSRange,

@@ -35,6 +35,8 @@ struct ControllerTests {
             ("historical_isolation", testHistoricalControllerIsolation),
             ("historical_textview", testDisposableTextViewReconversion),
             ("historical_imk_selection", testIMKMarkedSelectionPreservesCancelAndConfirm),
+            ("historical_owned_mark_proof", testHistoricalOwnedMarkProof),
+            ("historical_owned_mark_negatives", testHistoricalOwnedMarkNegatives),
             ("read_reentrancy", testOrdinaryReadReentrancy),
             ("replacement_read_reentrancy", testReplacementReadReentrancy),
             ("historical_read_reentrancy", testHistoricalReadReentrancy),
@@ -480,6 +482,193 @@ struct ControllerTests {
         expectRange(client.selectedRange(), NSRange(location: 10, length: 0), "confirm must end before the unchanged delimiter/suffix")
     }
 
+    private static func ownedMarkFixture() -> (RecordingClient, TestTacitController, Int) {
+        // Both words are captured by the real controller before enabling the proxy
+        // fault. The second owned word is later text that must remain untouched.
+        let (client, controller, start) = historicalFixture(textView: true)
+        precondition(start == 4 && client.documentText == "앞😀 안녕 hello ")
+        precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: 13))
+        let nativeMark = client.nativeMarkedRange
+        expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "preopening native caret")
+        client.setOffsetActiveProxyMarkedRange(true)
+        expectRange(client.nativeMarkedRange, nativeMark, "enabling proxy fault cannot create or move a host mark")
+        expectRange(client.markedRange(), nativeMark, "inactive proxy mark remains unchanged")
+        expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "proxy fault cannot move the host caret")
+        precondition(client.documentText == "앞😀 안녕 hello ")
+        return (client, controller, start)
+    }
+
+    private static func expectOwnedHostMark(_ client: RecordingClient, text: String, _ message: String) {
+        let expectedDocument = "앞😀 " + text + " hello "
+        let range = NSRange(location: 4, length: text.utf16.count)
+        expectRange(client.nativeMarkedRange, range, "\(message): actual NSTextView mark")
+        expectMark(client, at: 4, text: text, "\(message): actual marked text")
+        expectRange(client.nativeSelection, NSRange(location: NSMaxRange(range), length: 0), "\(message): actual caret before suffix")
+        expectRange(client.selectedRange(), client.nativeSelection, "\(message): selection echo is not offset")
+        expectRange(client.markedRange(), NSRange(location: 5, length: range.length), "\(message): only the proxy mark is offset")
+        precondition(client.documentText == expectedDocument, "\(message): exact prefix, word and later text")
+        precondition(client.length() == expectedDocument.utf16.count, "\(message): authoritative document length")
+        let whole = NSRange(location: 0, length: expectedDocument.utf16.count)
+        var actual = NSRange(location: NSNotFound, length: NSNotFound)
+        precondition(client.string(from: whole, actualRange: &actual) == expectedDocument, "\(message): real host read contents")
+        expectRange(actual, whole, "\(message): real host read coordinates")
+    }
+
+    private static func expectOwnedHostSettlement(_ client: RecordingClient, text: String, _ message: String) {
+        let expectedDocument = "앞😀 " + text + " hello "
+        precondition(client.documentText == expectedDocument, "\(message): exact settled document")
+        precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: expectedDocument.utf16.count), "\(message): actual host mark must be absent")
+        expectRange(client.markedRange(), client.nativeMarkedRange, "\(message): absent proxy mark is never offset")
+        expectRange(client.nativeSelection, NSRange(location: 4 + text.utf16.count, length: 0), "\(message): actual settled caret before suffix")
+        expectRange(client.selectedRange(), client.nativeSelection, "\(message): exact selection echo")
+        precondition(client.length() == expectedDocument.utf16.count, "\(message): exact settled length")
+    }
+
+    private static func testHistoricalOwnedMarkProof() {
+        let (client, controller, start) = ownedMarkFixture()
+        openHistorical(client, controller, start)
+        expectOwnedHostMark(client, text: "dkssud", "open with actual {4,6}, proxy {5,6}, caret 10")
+        // On f5b9aee the host is already correct above, but proxy equality discards
+        // ownership. This cycle must fail behaviorally there, not in fixture setup.
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        expectOwnedHostMark(client, text: "안녕", "cycle with actual {4,2}, proxy {5,2}, caret 6")
+        let beforeCancel = client.insertTextCallCount
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.insertTextCallCount == beforeCancel + 1, "cancel must settle with exactly one real insert")
+        expectOwnedHostSettlement(client, text: "안녕", "cancel")
+
+        client.setSelection(NSRange(location: 5, length: 0))
+        openHistorical(client, controller, start)
+        expectOwnedHostMark(client, text: "dkssud", "reopen after cancel")
+        let beforeConfirm = client.insertTextCallCount
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.insertTextCallCount == beforeConfirm + 1, "confirm must settle exactly once")
+        expectOwnedHostSettlement(client, text: "dkssud", "confirm")
+
+        // Reopen the now-Latin occurrence, cycle all the way back to its starting
+        // rendering and confirm: a full loop must preserve the exact actual host.
+        client.setSelection(NSRange(location: 5, length: 0))
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        expectOwnedHostMark(client, text: "안녕", "full loop open")
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        expectOwnedHostMark(client, text: "dkssud", "full loop return")
+        let beforeLoopConfirm = client.insertTextCallCount
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.insertTextCallCount == beforeLoopConfirm + 1)
+        expectOwnedHostSettlement(client, text: "dkssud", "full loop confirm")
+    }
+
+    private static func expectNoHistoricalEdits(_ client: RecordingClient, _ controller: TestTacitController, _ message: String) {
+        let text = client.documentText
+        let mark = client.nativeMarkedRange
+        let selection = client.nativeSelection
+        let marks = client.setMarkedTextCallCount
+        let inserts = client.insertTextCallCount
+        // A failed transaction cannot be resurrected by gestures or lifecycle
+        // settlement. Do not dispatch an ordinary letter into an unowned mark.
+        _ = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
+        _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
+        controller.commitComposition(client)
+        precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "\(message): no fallback or compensating edit")
+        precondition(client.documentText == text, "\(message): no subsequent document edit")
+        expectRange(client.nativeMarkedRange, mark, "\(message): no subsequent actual mark change")
+        expectRange(client.nativeSelection, selection, "\(message): no subsequent actual selection change")
+    }
+
+    private static func testHistoricalOwnedMarkNegatives() {
+        testHistoricalActualMisplacedMarkRefuses()
+        testHistoricalActualBadSelectionRefuses()
+        testHistoricalOutsideContextCallbackRefuses()
+        testHistoricalIgnoredRangedOperationsRefuse()
+        testHistoricalPreopeningForeignMarkRefuses()
+    }
+
+    private static func testHistoricalActualMisplacedMarkRefuses() {
+        let (client, controller, _) = ownedMarkFixture()
+        client.setMisplaceRangedMarkedText(true)
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts, "misplaced open must stop after one attempted mark")
+        // The real target is {5,2}, not merely false metadata: it replaces 녕 +
+        // the delimiter, changes the actual text/caret and grows length 13 to 17.
+        precondition(client.documentText == "앞😀 안dkssudhello " && client.length() == 17)
+        expectRange(client.nativeMarkedRange, NSRange(location: 5, length: 6), "actual misplaced host mark")
+        expectRange(client.markedRange(), NSRange(location: 6, length: 6), "proxy offset remains independent of actual misplacement")
+        expectRange(client.nativeSelection, NSRange(location: 11, length: 0), "actual misplaced host caret")
+        client.setMisplaceRangedMarkedText(false)
+        expectNoHistoricalEdits(client, controller, "actual misplaced mark refusal")
+    }
+
+    private static func testHistoricalActualBadSelectionRefuses() {
+        let (client, controller, _) = ownedMarkFixture()
+        client.setWrongMarkedTextSelection(true)
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        precondition(client.documentText == "앞😀 dkssud hello " && client.length() == 17)
+        expectRange(client.nativeMarkedRange, NSRange(location: 4, length: 6), "bad selection follows a real correctly placed mark")
+        expectRange(client.nativeSelection, NSRange(location: 4, length: 6), "bad selection is a real host selection change, not a proxy mark offset")
+        expectRange(client.markedRange(), NSRange(location: 5, length: 6), "bad selection leaves the independent proxy offset unchanged")
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+        client.setWrongMarkedTextSelection(false)
+        expectNoHistoricalEdits(client, controller, "actual bad selection refusal")
+    }
+
+    private static func testHistoricalOutsideContextCallbackRefuses() {
+        let (client, controller, _) = ownedMarkFixture()
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        var callbackCount = 0
+        client.setMarkedTextCallback {
+            callbackCount += 1
+            // An independent real edit outside the historical word, during native
+            // application. Same length preserves offsets but not exact context.
+            client.insertText("뒤", replacementRange: NSRange(location: 0, length: 1))
+        }
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        client.setMarkedTextCallback(nil)
+        precondition(callbackCount == 1 && client.documentText == "뒤😀 dkssud hello ")
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts + 1, "only the attempted mark and injected outside-context edit may run")
+        expectNoHistoricalEdits(client, controller, "outside-context callback refusal")
+    }
+
+    private static func testHistoricalIgnoredRangedOperationsRefuse() {
+        do {
+            let (client, controller, _) = ownedMarkFixture()
+            client.setIgnoreRangedMarkedText(true)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+            precondition(client.documentText == "앞😀 안녕 hello ")
+            expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "ignored real mark preserves original interior caret")
+            precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: 13))
+            precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+            client.setIgnoreRangedMarkedText(false)
+            expectNoHistoricalEdits(client, controller, "ignored ranged mark refusal")
+        }
+        do {
+            let (client, controller, start) = ownedMarkFixture()
+            openHistorical(client, controller, start)
+            expectOwnedHostMark(client, text: "dkssud", "before ignored ranged insert")
+            client.setIgnoreRangedInsertText(true)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(press("\r", keyCode: 36, controller: controller, client: client))
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts + 1, "failed confirm must attempt one ranged insert only")
+            expectOwnedHostMark(client, text: "dkssud", "ignored insert must leave the actual mark active")
+            client.setIgnoreRangedInsertText(false)
+            expectNoHistoricalEdits(client, controller, "ignored ranged insert refusal requires final mark absence")
+        }
+    }
+
+    private static func testHistoricalPreopeningForeignMarkRefuses() {
+        let (client, controller, _) = ownedMarkFixture()
+        // Same text, correct coordinates and interior caret are insufficient: this
+        // preexisting host mark was never issued by this controller transaction.
+        client.setMarkedText(NSAttributedString(string: "안녕"), selectionRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 4, length: 2))
+        precondition(client.documentText == "앞😀 안녕 hello ")
+        expectRange(client.nativeMarkedRange, NSRange(location: 4, length: 2), "preopening foreign actual mark")
+        expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "preopening foreign interior caret")
+        expectRange(client.markedRange(), NSRange(location: 5, length: 2), "preopening foreign proxy echo")
+        expectNoHistoricalEdits(client, controller, "preopening foreign mark must strictly refuse")
+    }
+
     /// Schedule the existing one-shot fixture callback at a particular external getter.
     private static func onRead(_ client: RecordingClient, number: Int, _ callback: @escaping () -> Void) {
         precondition(number > 0)
@@ -570,8 +759,9 @@ struct ControllerTests {
     }
 
     private static func testHistoricalReadReentrancy() {
-        // Initial, pre-edit validation, and post-edit receipt each read five native getters.
-        for read in 1...15 {
+        // Initial and pre-edit snapshots read five getters; the owned post-mark receipt
+        // reads four authoritative getters without querying the unreliable proxy mark.
+        for read in 1...14 {
             for secure in [false, true] {
                 let (a, controller, _) = historicalFixture()
                 let b = RecordingClient(text: "B:")
