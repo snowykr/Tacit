@@ -90,6 +90,14 @@ Just type. The dotted underline shows the current guess — the same result Spac
 
 **Learning.** Repeat a correction twice and it sticks. The autocomplete profile only suggests words you typed **2+ times**, so one-off passwords and typos never show up.
 
+### macOS: re-read a recent committed word
+
+Even after more typing or caret navigation in the same field, you can re-read a **recent, unchanged whole word typed and committed through Tacit in English, Korean or mixed English/Korean**. Place a collapsed caret strictly **inside** the word, not at either edge or on a delimiter. **Esc** opens the next reading where the existing per-app Esc policy permits; otherwise use **Shift+Esc**. While open, **Shift+Esc** cycles, plain **Esc** cancels to the pre-open spelling, and **Enter** confirms. Both cancel and confirm leave the caret at the word end, before the preserved delimiter and following text.
+
+Tacit retains case-preserving original engine inputs for **at most 20 recent words, transiently in memory**; no reconversion keystroke history is written to disk. Field changes, deactivation, reset and secure input clear this state. Pasted, preexisting or modified arbitrary words are ineligible. Historical Japanese reconversion, other platforms and arbitrary clause resizing are not supported. Existing immediate postcommit Esc and Japanese input behavior are unchanged.
+
+The app must follow the public InputMethodKit (IMK) contract and provide document access plus exact text, selection and marked-range reads. Reopening is refused when prerequisites are missing; range/text disagreements or other anomalies invalidate the relevant transient state. Invisible same-text external replacement and clients violating the documented IMK replacement contract are outside the guarantee. This does not guarantee interoperability with every installed app. Unsupported clients keep ordinary typing.
+
 ## Installation
 
 ### Windows

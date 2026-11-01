@@ -6,6 +6,7 @@ use crate::decide::engine::{DecisionEngine, Language};
 use crate::decide::segmenter::JapaneseSegmenter;
 
 pub(super) struct Committed {
+    pub(super) occurrence: Option<u64>,
     pub(super) keys: String,
     /// What the engine chose before any Esc.
     pub(super) decided: Language,
@@ -33,7 +34,7 @@ impl InputSession {
         let cursor = client.selected_range();
         if cursor.location == NOT_FOUND
             || cursor.length != 0
-            || cursor.location != range.end()
+            || range.location.checked_add(range.length) != Some(cursor.location)
             || client.text_in(range).as_deref() != Some(commit.text.as_str())
         {
             return None;
@@ -48,8 +49,10 @@ impl InputSession {
         };
         let text = format!("{reading}{}", commit.boundary);
         client.insert_text(&text, Some(range));
+        self.recent_stage_flip(commit.occurrence, &reading, language);
         self.previous_language = Some(language.sentence_language());
         Some(Committed {
+            occurrence: commit.occurrence,
             keys: commit.keys.clone(),
             decided: commit.decided,
             committed_as: commit.committed_as,

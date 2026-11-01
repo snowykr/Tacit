@@ -39,6 +39,7 @@ mod flip;
 mod japanese;
 mod key;
 mod preview;
+mod reconversion;
 pub mod testing;
 mod word;
 
@@ -49,6 +50,11 @@ use flip::Committed;
 pub use japanese::Conversion;
 pub use key::Key;
 pub use preview::Trace;
+use reconversion::Recent;
+pub use reconversion::{
+    CaptureObservation, CaptureStage, RecentAction, RecentEditAction, RecentRange, RecentReply,
+    RecentRequest, Snapshot, RECENT_WIRE_LIMIT,
+};
 use word::WordState;
 
 use std::sync::Arc;
@@ -74,6 +80,7 @@ struct Word {
     text: String,
     language: Language,
     decided: Language,
+    occurrence: Option<u64>,
 }
 
 /// Japanese: the conversion in progress and what feeds it.
@@ -145,6 +152,7 @@ pub struct InputSession {
     /// what is left there (`language_before_caret`).
     edited_back: bool,
     last_commit: Option<Committed>,
+    recent: Recent,
     paused: bool,
     /// Every word starts out read as Korean (`InputMode::Korean`).
     korean_only: bool,
@@ -189,6 +197,7 @@ impl InputSession {
             previous_language: None,
             edited_back: false,
             last_commit: None,
+            recent: Recent::default(),
             paused: false,
             korean_only: false,
             languages,
@@ -306,6 +315,7 @@ impl InputSession {
 
     /// A new text field became active: pick its app's policy and forget the sentence context.
     pub fn activate(&mut self, exe: Option<&str>) {
+        self.recent.clear();
         self.width.after_digit = false;
         self.word_after_digit = false;
         self.word.invalidate_correction_origin();
@@ -328,6 +338,10 @@ impl InputSession {
     /// Next mode in this text field: tacit → Korean → English → tacit. What was being typed
     /// goes in first.
     pub fn cycle_mode(&mut self, client: &mut dyn TextClient) {
+        if self.recent_busy() {
+            return;
+        }
+        self.recent.clear();
         match self.mode() {
             InputMode::Auto => {
                 self.commit(client);
@@ -344,6 +358,10 @@ impl InputSession {
 
     /// Pauses or resumes in this text field; what was being typed goes in first.
     pub fn toggle_pause(&mut self, client: &mut dyn TextClient) {
+        if self.recent_busy() {
+            return;
+        }
+        self.recent.clear();
         if !self.paused {
             self.commit(client);
         }
@@ -398,6 +416,9 @@ impl InputSession {
 
     /// Returns true when the key was consumed.
     pub fn handle(&mut self, key: Key, client: &mut dyn TextClient) -> bool {
+        if self.recent_busy() {
+            return true;
+        }
         if !self.policy.enabled || self.paused {
             return false;
         }
@@ -476,6 +497,7 @@ impl InputSession {
             self.commit(client);
         }
         if self.word.keys().is_empty() {
+            self.recent_start(client);
             self.last_recorded = None; // a new word
             if std::mem::take(&mut self.edited_back) {
                 self.previous_language = self
@@ -552,6 +574,7 @@ impl InputSession {
             // The owned suffix is gone, but its preceding digit is still in the app.
             self.width.after_digit = std::mem::take(&mut self.word_after_digit);
             self.word.reset();
+            self.recent.clear_origin();
         }
         self.update_preview(client);
         true
@@ -638,19 +661,22 @@ impl InputSession {
             client.selected_range().location
         };
         self.word_before_digit = ch.is_ascii_digit();
-        let word = self.finish_word();
+        self.recent_check_origin(client);
+        let boundary = ch.to_string();
+        let word = self.finish_word(&boundary);
         self.word_before_digit = false;
         self.width.after_digit = ch.is_numeric();
         // Only the word goes in; the app types the space or punctuation itself, as with
         // the system's Korean input.
         client.insert_text(&word.text, None);
         self.last_commit = Some(Committed {
+            occurrence: word.occurrence,
             keys: word.keys,
             decided: word.decided,
             committed_as: word.language,
             language: word.language,
             text: format!("{}{}", word.text, ch),
-            boundary: ch.to_string(),
+            boundary,
             location,
         });
         false
@@ -713,6 +739,7 @@ impl InputSession {
         };
         let language = self.word.shown_language().unwrap_or(Language::English);
         self.word.reset();
+        self.recent.clear_origin();
         self.word_after_digit = false;
         client.insert_text(&word, None);
         if let Some(h) = &self.history {
@@ -747,6 +774,9 @@ impl InputSession {
 
     /// Commits whatever is in progress as-is (focus change, shortcut, deactivation).
     pub fn commit(&mut self, client: &mut dyn TextClient) {
+        if self.recent_busy() {
+            return;
+        }
         self.width.after_digit = false;
         self.close_flip_window();
         #[cfg(feature = "japanese")]
@@ -767,7 +797,8 @@ impl InputSession {
             self.word_after_digit = false;
             return;
         }
-        let word = self.finish_word();
+        self.recent_check_origin(client);
+        let word = self.finish_word("");
         client.insert_text(&word.text, None);
     }
 
@@ -775,6 +806,7 @@ impl InputSession {
     /// word doesn't continue the previous sentence.
     pub fn commit_for_new_context(&mut self, client: &mut dyn TextClient) {
         self.commit(client);
+        self.recent.clear();
         if let Some(h) = &self.history {
             h.flush();
             h.reload();
@@ -800,7 +832,7 @@ impl InputSession {
     }
 
     /// Decides the current word, learns an Esc override, and resets the buffer.
-    fn finish_word(&mut self) -> Word {
+    fn finish_word(&mut self, boundary: &str) -> Word {
         let engine_choice = self.committed_language();
         let language = self.word.override_language().unwrap_or(engine_choice);
         #[cfg(feature = "japanese")]
@@ -840,7 +872,9 @@ impl InputSession {
         if let Some(h) = &self.history {
             h.record(&text);
         }
+        let occurrence = self.recent_stage_word(&text, language, decided, boundary);
         let word = Word {
+            occurrence,
             keys: std::mem::take(self.word.keys_mut()),
             text,
             language,

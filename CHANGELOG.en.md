@@ -9,6 +9,10 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- On macOS, re-read a recent unchanged whole English/Korean word typed through Tacit from an interior caret, even after more typing or navigation. Open with Esc where existing policy permits or Shift+Esc, cycle with Shift+Esc, cancel with Esc and confirm with Enter, preserving delimiters and following text. Support requires a public-IMK-contract client with exact document/range access; original inputs are retained transiently for at most 20 recent words, and unsupported clients keep ordinary typing.
+
 ### Fixed
 
 - Digits now supply their context to the following word, including after another word, so units such as `10cm` and `10fps` keep their Latin reading. Deleting an owned suffix preserves its numeric origin, while context changes and internal word splits prevent that origin from leaking to unrelated text.

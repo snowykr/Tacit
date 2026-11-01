@@ -5,7 +5,10 @@
 //! composing text), `B<n>` delete n UTF-16 units before the caret.
 
 use super::testing::FakeTextField;
-use super::{InputMode, InputSession, Key, NoopClient, Range, TextClient};
+use super::{
+    InputMode, InputSession, Key, NoopClient, Range, RecentReply, RecentRequest, TextClient,
+    RECENT_WIRE_LIMIT,
+};
 
 const SEP: char = '\u{1}';
 
@@ -175,6 +178,7 @@ impl TextClient for Recorder {
 pub struct Ime {
     session: InputSession,
     composing: String,
+    composing_origin: Option<usize>,
 }
 
 impl Ime {
@@ -183,7 +187,17 @@ impl Ime {
         Self {
             session,
             composing: String::new(),
+            composing_origin: None,
         }
+    }
+
+    /// Replaces a reloaded engine without reusing any receipt/occurrence IDs on this handle.
+    /// Call reset before loading the replacement to persist ordinary learning first.
+    /// No ownership or provenance transfers into the fresh session.
+    pub fn replace_session(&mut self, mut session: InputSession) {
+        self.discard();
+        session.recent.inherit_sequence(&self.session.recent);
+        self.session = session;
     }
 
     /// A new text field: `package` picks the app's policy.
@@ -198,17 +212,58 @@ impl Ime {
         before_start: Option<usize>,
         f: impl FnOnce(&mut InputSession, &mut Recorder) -> bool,
     ) -> String {
-        let before = match before {
+        // Do not even reconcile ordinary context while a historical proposal/mark is owned.
+        if self.session.recent_busy() {
+            return "1".into();
+        }
+        let had_composition = !self.composing.is_empty();
+        let mut origin = match before {
             Some(before) => {
-                if !before.ends_with(&self.composing) {
-                    // The caret moved away from the word: the app ended the composition.
+                if had_composition && !before.ends_with(&self.composing) {
+                    // Only an owned composition mismatch implies uncertain continuity.
                     self.reset();
                 }
-                before
+                before_start
             }
-            None => &self.composing,
+            None if had_composition => before_start.or(self.composing_origin),
+            None => before_start,
         };
-        let mut rec = Recorder::new(before, &self.composing, before_start);
+        let owned_before;
+        let before = match before {
+            Some(before) => before,
+            None => {
+                owned_before = self.composing.clone();
+                &owned_before
+            }
+        };
+        if !self.composing.is_empty() {
+            let candidate = origin.and_then(|start| {
+                before
+                    .encode_utf16()
+                    .count()
+                    .checked_sub(self.composing.encode_utf16().count())
+                    .and_then(|offset| start.checked_add(offset))
+            });
+            if self.composing_origin.is_some()
+                && candidate.is_some()
+                && candidate != self.composing_origin
+            {
+                self.reset();
+            } else if self.composing_origin.is_none() {
+                // A matching suffix never repairs an originally unknown coordinate identity.
+                origin = None;
+            }
+        }
+        if origin
+            .and_then(|start| start.checked_add(before.encode_utf16().count()))
+            .is_none_or(|end| end == super::NOT_FOUND)
+        {
+            origin = None;
+        }
+        if origin.is_none() {
+            self.session.recent_request(RecentRequest::Invalidate);
+        }
+        let mut rec = Recorder::new(before, &self.composing, origin);
         let consumed = f(&mut self.session, &mut rec);
         // Without a coordinate identity, any commit made during this call must not leave an
         // undo window that could later be matched to an unrelated recovered document suffix.
@@ -219,16 +274,20 @@ impl Ime {
                     .checked_add(commit.text.encode_utf16().count())
                     .is_some_and(|end| end != super::NOT_FOUND)
         });
-        if before_start.is_none() || !valid_commit_range {
+        if origin.is_none() || !valid_commit_range {
             self.session.close_flip_window();
         }
         self.composing = rec.composing();
+        let marked = rec.marked_range();
+        self.composing_origin = (!self.composing.is_empty() && marked.location != super::NOT_FOUND)
+            .then_some(marked.location);
         rec.render(consumed)
     }
 
     /// `before_start` is the UTF-16 coordinate of `before`'s first unit in the caller's stable
     /// text-field coordinate domain. With no `before`, it is the owned composition's start;
-    /// `None` means the coordinate identity is unknown. A later matching suffix does not restore
+    /// `None` with no saved composing origin means the coordinate identity is unknown.
+    /// A null context retains a known owned origin. A later matching suffix does not restore
     /// the identity of a commit made while its origin was unknown. `Some(before)` is authoritative,
     /// including `Some("")`. When before is `None`, only this bridge's composition is retained,
     /// not external text or committed history.
@@ -248,6 +307,55 @@ impl Ime {
     pub fn reset(&mut self) {
         self.session.commit_for_new_context(&mut NoopClient);
         self.composing.clear();
+        self.composing_origin = None;
+    }
+
+    /// Strict, bounded historical protocol. An edit is only a proposal; the caller must
+    /// apply it outside this call and acknowledge exact observed document state.
+    pub fn reconversion(&mut self, request: &str) -> String {
+        let request = (request.len() <= RECENT_WIRE_LIMIT)
+            .then(|| serde_json::from_str::<RecentRequest>(request).ok())
+            .flatten();
+        let response = match request {
+            Some(request) => self.session.recent_request(request),
+            None => {
+                self.session.recent_request(RecentRequest::Invalidate);
+                RecentReply::Error {
+                    reason: "invalid_request".into(),
+                }
+            }
+        };
+        match serde_json::to_string(&response) {
+            Ok(response) if response.len() <= RECENT_WIRE_LIMIT => response,
+            _ => {
+                self.session.recent_request(RecentRequest::Invalidate);
+                r#"{"status":"error","reason":"invalid_reply"}"#.into()
+            }
+        }
+    }
+
+    /// Same-field termination uses only owned composing text and its saved absolute origin.
+    /// It retains recent ownership; an active historical edit must be terminated separately.
+    pub fn end_composition(&mut self) -> String {
+        if self.session.recent_busy() {
+            return "1".into();
+        }
+        // An idle commitComposition callback has no coordinate observation and must not
+        // invalidate entries already captured in this same field.
+        let mut rec = Recorder::new(&self.composing, &self.composing, self.composing_origin);
+        let consumed = self.session.end_composition(&mut rec);
+        self.composing = rec.composing();
+        if self.composing.is_empty() {
+            self.composing_origin = None;
+        }
+        rec.render(consumed)
+    }
+
+    /// Secure/anomalous teardown: no client calls, finalization, learning or History access.
+    pub fn discard(&mut self) {
+        self.composing.clear();
+        self.composing_origin = None;
+        self.session.discard();
     }
 
     /// Pauses or resumes tacit using the same text and coordinate contract as `key`.
@@ -305,6 +413,215 @@ impl Ime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ime() -> Ime {
+        let languages = crate::Languages::legacy(false);
+        let session = InputSession::new(
+            crate::make_engine(None, &languages),
+            crate::AppPolicies::default(),
+            true,
+        );
+        let mut ime = Ime::with_session(session);
+        ime.activate("test");
+        assert!(ime
+            .reconversion(r#"{"type":"enable","enabled":true}"#)
+            .contains("accepted"));
+        ime
+    }
+
+    #[test]
+    fn saved_composition_origin_survives_null_context_and_same_field_end() {
+        let mut ime = ime();
+        ime.key(LETTER, 'd', Some("prefix "), Some(0));
+        for ch in "kssud".chars() {
+            ime.key(LETTER, ch, None, None);
+        }
+        assert_eq!(ime.composing_origin, Some(7));
+        assert_eq!(ime.end_composition(), "1\u{1}I안녕");
+        assert!(ime.composing.is_empty());
+        assert_eq!(ime.composing_origin, None);
+        let capture = ime.reconversion(r#"{"type":"capture"}"#);
+        assert!(capture.contains("\"location\":7"), "{capture}");
+        assert!(capture.contains("\"text\":\"안녕\""), "{capture}");
+        assert_eq!(ime.end_composition(), "1");
+        assert_eq!(ime.reconversion(r#"{"type":"capture"}"#), capture);
+    }
+
+    #[test]
+    fn unknown_origin_cannot_be_recovered_by_a_matching_owned_suffix() {
+        let mut ime = ime();
+        ime.key(LETTER, 'd', None, None);
+        let before = ime.composing.clone();
+        ime.key(LETTER, 'k', Some(&before), Some(20));
+        assert_eq!(ime.composing_origin, None);
+        ime.end_composition();
+        assert_eq!(
+            ime.reconversion(r#"{"type":"capture"}"#),
+            r#"{"status":"none"}"#
+        );
+        assert!(!ime.session.has_flip_window());
+    }
+
+    #[test]
+    fn owned_mismatch_resets_but_idle_navigation_preserves_capture() {
+        let mut ime = ime();
+        ime.key(LETTER, 'd', Some(""), Some(0));
+        let mut fresh = self::ime();
+        assert_eq!(
+            ime.key(LETTER, 'k', Some(""), Some(0)),
+            fresh.key(LETTER, 'k', Some(""), Some(0))
+        );
+        ime.discard();
+        for ch in "dkssud".chars() {
+            ime.key(LETTER, ch, None, Some(0));
+        }
+        ime.end_composition();
+        let capture = ime.reconversion(r#"{"type":"capture"}"#);
+        assert!(capture.contains("\"status\":\"capture\""));
+        ime.key(99, '\0', Some("different caret"), Some(0));
+        assert_eq!(ime.reconversion(r#"{"type":"capture"}"#), capture);
+    }
+
+    #[test]
+    fn changed_absolute_composition_origin_is_not_repaired_by_equal_text() {
+        let mut ime = ime();
+        ime.key(LETTER, 'd', Some("prefix "), Some(0));
+        let before = format!("other {}", ime.composing);
+        let mut fresh = self::ime();
+        assert_eq!(
+            ime.key(LETTER, 'k', Some(&before), Some(100)),
+            fresh.key(LETTER, 'k', Some(&before), Some(100))
+        );
+        assert_eq!(ime.composing_origin, fresh.composing_origin);
+    }
+
+    #[test]
+    fn pending_and_open_history_block_every_ordinary_mutator_before_context_reconciliation() {
+        use super::super::{CaptureObservation, CaptureStage, RecentAction, RecentRange, Snapshot};
+        let mut ime = ime();
+        for ch in "dkssud".chars() {
+            ime.key(LETTER, ch, None, Some(0));
+        }
+        ime.end_composition();
+        let RecentReply::Capture { id, .. } =
+            serde_json::from_str::<RecentReply>(&ime.reconversion(r#"{"type":"capture"}"#))
+                .unwrap()
+        else {
+            panic!("capture")
+        };
+        let request = RecentRequest::CaptureAck {
+            id,
+            stage: CaptureStage::Word,
+            observation: Some(CaptureObservation {
+                range: RecentRange {
+                    location: 0,
+                    length: 2,
+                },
+                text: "안녕".into(),
+                selected: RecentRange {
+                    location: 2,
+                    length: 0,
+                },
+                marked: None,
+            }),
+        };
+        assert!(ime
+            .reconversion(&serde_json::to_string(&request).unwrap())
+            .contains("accepted"));
+        let snapshot = Snapshot {
+            document_length: 2,
+            start: 0,
+            text: "안녕".into(),
+            selected: RecentRange {
+                location: 1,
+                length: 0,
+            },
+            marked: None,
+        };
+        let request = RecentRequest::Prepare {
+            action: RecentAction::Cycle,
+            snapshot,
+        };
+        let RecentReply::Edit {
+            id,
+            range,
+            text,
+            caret,
+            ..
+        } = serde_json::from_str::<RecentReply>(
+            &ime.reconversion(&serde_json::to_string(&request).unwrap()),
+        )
+        .unwrap()
+        else {
+            panic!("edit")
+        };
+        for acknowledged in [false, true] {
+            if acknowledged {
+                let length = text.encode_utf16().count() as i64;
+                let request = RecentRequest::Ack {
+                    id: id.clone(),
+                    snapshot: Some(Snapshot {
+                        document_length: length,
+                        start: 0,
+                        text: text.clone(),
+                        selected: RecentRange {
+                            location: caret,
+                            length: 0,
+                        },
+                        marked: Some(RecentRange {
+                            location: range.location,
+                            length,
+                        }),
+                    }),
+                };
+                assert!(ime
+                    .reconversion(&serde_json::to_string(&request).unwrap())
+                    .contains("accepted"));
+            }
+            assert_eq!(ime.key(LETTER, 'x', Some("mismatch"), None), "1");
+            assert_eq!(ime.toggle_pause(None, None), "1");
+            assert_eq!(ime.cycle_mode(None, None), "1");
+            assert_eq!(ime.choose_reading(0, None, None), "1");
+            assert_eq!(ime.end_composition(), "1");
+            assert!(!ime.paused());
+            assert_eq!(ime.mode(), MODE_AUTO);
+            assert!(ime.composing.is_empty());
+            assert!(ime.session.recent_busy());
+        }
+        ime.discard();
+        assert!(!ime.session.recent_busy());
+    }
+
+    #[test]
+    fn malformed_wire_and_discard_clear_transient_ownership() {
+        for request in [
+            "{",
+            r#"{"type":"capture","extra":true}"#,
+            r#"{"type":"unknown"}"#,
+        ] {
+            let mut ime = ime();
+            ime.key(LETTER, 'd', Some(""), Some(0));
+            ime.end_composition();
+            assert!(ime.reconversion(request).contains("\"status\":\"error\""));
+            assert_eq!(
+                ime.reconversion(r#"{"type":"capture"}"#),
+                r#"{"status":"none"}"#
+            );
+        }
+        let mut ime = ime();
+        ime.key(LETTER, 'd', Some(""), Some(0));
+        ime.discard();
+        assert!(ime.composing.is_empty());
+        assert_eq!(ime.composing_origin, None);
+        assert_eq!(ime.end_composition(), "1");
+        assert_eq!(
+            ime.reconversion(r#"{"type":"capture"}"#),
+            r#"{"status":"none"}"#
+        );
+        assert!(ime
+            .reconversion(&" ".repeat(super::super::RECENT_WIRE_LIMIT + 1))
+            .contains("error"));
+    }
 
     #[test]
     fn unrepresentable_commit_coordinates_cannot_leave_a_flip_window() {

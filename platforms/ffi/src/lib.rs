@@ -39,7 +39,7 @@ impl State {
         let fresh = stamps(&self.dir);
         if fresh != self.stamps {
             self.ime.reset();
-            self.ime = Ime::with_session(session_in(&self.dir));
+            self.ime.replace_session(session_in(&self.dir));
             self.stamps = fresh;
         }
         self.ime.activate(app);
@@ -200,6 +200,51 @@ pub extern "C" fn ts_toggle_pause(
     }))
 }
 
+/// Strict historical requests use at most 64 KiB before the terminating NUL. Unlike ordinary
+/// context strings, malformed UTF-8 is never replaced. The caller owns readable storage up to
+/// its first NUL (or limit + 1 bytes for an oversized/unterminated request).
+fn reconversion_text(request: *const c_char) -> Option<String> {
+    if request.is_null() {
+        return None;
+    }
+    for length in 0..=tacit_core::session::RECENT_WIRE_LIMIT {
+        // SAFETY: the C caller supplies readable request storage as documented above.
+        if unsafe { *request.add(length) } == 0 {
+            // SAFETY: all `length` bytes were inspected before the terminating NUL.
+            let bytes = unsafe { std::slice::from_raw_parts(request.cast::<u8>(), length) };
+            return std::str::from_utf8(bytes).ok().map(str::to_owned);
+        }
+    }
+    None
+}
+
+/// Returns a proposal only. The handle lock is released before native application/observation.
+#[no_mangle]
+pub extern "C" fn ts_reconversion(h: *mut TacitHandle, request: *const c_char) -> *mut c_char {
+    reply(with(
+        h,
+        r#"{"status":"error","reason":"unavailable"}"#.into(),
+        |state| {
+            match reconversion_text(request) {
+                Some(request) => state.ime.reconversion(&request),
+                None => state.ime.reconversion(""), // malformed input also invalidates ownership
+            }
+        },
+    ))
+}
+
+/// Same-field ordinary composition termination; returns the existing consumed/M/I/B protocol.
+#[no_mangle]
+pub extern "C" fn ts_end_composition(h: *mut TacitHandle) -> *mut c_char {
+    reply(with(h, "0".into(), |state| state.ime.end_composition()))
+}
+
+/// Secure/anomalous teardown without client reads, edits, finalization or learning.
+#[no_mangle]
+pub extern "C" fn ts_discard(h: *mut TacitHandle) {
+    with(h, (), |state| state.ime.discard());
+}
+
 #[no_mangle]
 pub extern "C" fn ts_paused(h: *mut TacitHandle) -> c_int {
     with(h, false, |state| state.ime.paused()) as c_int
@@ -309,6 +354,7 @@ mod tests {
     struct Editor {
         units: Vec<u16>,
         cursor: usize,
+        selected_length: usize,
         marked: Option<Range<usize>>,
         document_origin: usize,
     }
@@ -320,6 +366,7 @@ mod tests {
             Self {
                 units,
                 cursor,
+                selected_length: 0,
                 marked: None,
                 document_origin,
             }
@@ -362,16 +409,24 @@ mod tests {
                 let rest = &command[tag.len_utf8()..];
                 match tag {
                     'M' | 'I' => {
-                        let target = self.marked.take().unwrap_or(self.cursor..self.cursor);
+                        let target = self
+                            .marked
+                            .take()
+                            .unwrap_or(self.cursor..self.cursor + self.selected_length);
                         assert!(target.start <= target.end && target.end <= self.units.len());
                         let inserted: Vec<u16> = rest.encode_utf16().collect();
                         self.units.splice(target.clone(), inserted.iter().copied());
                         self.cursor = target.start + inserted.len();
+                        self.selected_length = 0;
                         if tag == 'M' && !inserted.is_empty() {
                             self.marked = Some(target.start..self.cursor);
                         }
                     }
                     'B' => {
+                        assert_eq!(
+                            self.selected_length, 0,
+                            "relative deletion requires collapsed selection"
+                        );
                         let count: usize = rest.parse().expect("B count must be UTF-16 units");
                         let old_cursor = self.cursor;
                         let start = old_cursor
@@ -403,9 +458,17 @@ mod tests {
                 0 | 1 => {
                     let mut buffer = [0; 2];
                     let inserted = ch.encode_utf16(&mut buffer);
-                    self.units
-                        .splice(self.cursor..self.cursor, inserted.iter().copied());
+                    self.units.splice(
+                        self.cursor..self.cursor + self.selected_length,
+                        inserted.iter().copied(),
+                    );
                     self.cursor += inserted.len();
+                    self.selected_length = 0;
+                }
+                2 if self.selected_length > 0 => {
+                    self.units
+                        .drain(self.cursor..self.cursor + self.selected_length);
+                    self.selected_length = 0;
                 }
                 2 if self.cursor > 0 => {
                     self.cursor -= 1;
@@ -477,6 +540,722 @@ mod tests {
         }
     }
 
+    // These helpers intentionally exercise the exported C boundary without introducing a new
+    // dependency. Replies used here contain simple scalar strings; snapshots escape input text.
+    fn quoted(text: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+                ch => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn wire(h: *mut TacitHandle, request: &str) -> String {
+        let request = CString::new(request).unwrap();
+        result(ts_reconversion(h, request.as_ptr()))
+    }
+
+    fn assert_status(reply: &str, status: &str) {
+        assert!(
+            reply.contains(&format!("\"status\":\"{status}\"")),
+            "{reply}"
+        );
+    }
+
+    fn string_field<'a>(reply: &'a str, field: &str) -> &'a str {
+        let start = format!("\"{field}\":\"");
+        let value = reply.split_once(&start).expect("string field").1;
+        let value = value.split_once('"').expect("closing quote").0;
+        assert!(!value.contains('\\'), "helper expects an unescaped scalar");
+        value
+    }
+
+    fn number_field(reply: &str, field: &str) -> i64 {
+        let start = format!("\"{field}\":");
+        reply
+            .split_once(&start)
+            .expect("number field")
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn range_json(location: i64, length: i64) -> String {
+        format!("{{\"location\":{location},\"length\":{length}}}")
+    }
+
+    fn enable_recent(h: *mut TacitHandle) {
+        assert_status(&wire(h, r#"{"type":"enable","enabled":true}"#), "accepted");
+    }
+
+    impl Editor {
+        fn snapshot(&self) -> String {
+            let selected = range_json(
+                (self.document_origin + self.cursor) as i64,
+                self.selected_length as i64,
+            );
+            let marked = self.marked.as_ref().map_or_else(
+                || "null".into(),
+                |r| {
+                    range_json(
+                        (self.document_origin + r.start) as i64,
+                        (r.end - r.start) as i64,
+                    )
+                },
+            );
+            format!("{{\"document_length\":{},\"start\":{},\"text\":{},\"selected\":{selected},\"marked\":{marked}}}",
+                self.document_origin + self.units.len(), self.document_origin, quoted(&self.text()))
+        }
+
+        fn prepare(&self, h: *mut TacitHandle, action: &str) -> String {
+            wire(
+                h,
+                &format!(
+                    "{{\"type\":\"prepare\",\"action\":\"{action}\",\"snapshot\":{}}}",
+                    self.snapshot()
+                ),
+            )
+        }
+
+        fn ack(&self, h: *mut TacitHandle, edit: &str) -> String {
+            wire(
+                h,
+                &format!(
+                    "{{\"type\":\"ack\",\"id\":{},\"snapshot\":{}}}",
+                    quoted(string_field(edit, "id")),
+                    self.snapshot()
+                ),
+            )
+        }
+
+        fn apply_recent(&mut self, edit: &str) {
+            assert_status(edit, "edit");
+            assert_eq!(
+                self.selected_length, 0,
+                "historical edits require collapsed selection"
+            );
+            let start = usize::try_from(number_field(edit, "location"))
+                .unwrap()
+                .checked_sub(self.document_origin)
+                .unwrap();
+            let length = usize::try_from(number_field(edit, "length")).unwrap();
+            let end = start.checked_add(length).unwrap();
+            assert!(end <= self.units.len());
+            String::from_utf16(&self.units[..start]).expect("scalar start");
+            String::from_utf16(&self.units[start..end]).expect("scalar end");
+            if let Some(marked) = &self.marked {
+                assert_eq!(
+                    marked,
+                    &(start..end),
+                    "active edit replaces exactly its mark"
+                );
+            }
+            let inserted: Vec<u16> = string_field(edit, "text").encode_utf16().collect();
+            self.units.splice(start..end, inserted.iter().copied());
+            self.cursor = start + inserted.len();
+            assert_eq!(
+                number_field(edit, "caret"),
+                (self.document_origin + self.cursor) as i64
+            );
+            self.marked = match string_field(edit, "action") {
+                "mark" => Some(start..self.cursor),
+                "insert" => None,
+                other => panic!("invalid edit action {other}"),
+            };
+        }
+
+        fn settle_capture(&self, h: *mut TacitHandle) -> Option<String> {
+            let capture = wire(h, r#"{"type":"capture"}"#);
+            if capture.contains("\"status\":\"none\"") {
+                return None;
+            }
+            assert_status(&capture, "capture");
+            let location = number_field(&capture, "location");
+            let mut length = number_field(&capture, "length");
+            if string_field(&capture, "stage") == "boundary" {
+                length += string_field(&capture, "boundary").encode_utf16().count() as i64;
+            }
+            let start = usize::try_from(location).unwrap() - self.document_origin;
+            let text = String::from_utf16(&self.units[start..start + length as usize]).unwrap();
+            let marked = self.marked.as_ref().map_or_else(
+                || "null".into(),
+                |r| {
+                    range_json(
+                        (self.document_origin + r.start) as i64,
+                        (r.end - r.start) as i64,
+                    )
+                },
+            );
+            let observation = format!(
+                "{{\"range\":{},\"text\":{},\"selected\":{},\"marked\":{marked}}}",
+                range_json(location, length),
+                quoted(&text),
+                range_json(
+                    (self.document_origin + self.cursor) as i64,
+                    self.selected_length as i64
+                )
+            );
+            let ack = wire(h, &format!("{{\"type\":\"capture_ack\",\"id\":{},\"stage\":{},\"observation\":{observation}}}",
+                quoted(string_field(&capture, "id")), quoted(string_field(&capture, "stage"))));
+            assert_status(&ack, "accepted");
+            Some(capture)
+        }
+
+        fn press_captured(&mut self, h: *mut TacitHandle, kind: c_int, ch: char) {
+            self.settle_capture(h);
+            let (before, origin) = self.before_window();
+            let out = call_at(h, kind, ch, Some(&before), origin);
+            let consumed = self.apply(&out);
+            self.settle_capture(h); // word receipt before the host inserts its delimiter
+            if !consumed {
+                self.native_key(kind, ch);
+            }
+        }
+
+        fn type_captured(&mut self, h: *mut TacitHandle, text: &str) {
+            for ch in text.chars() {
+                self.press_captured(h, if ch.is_ascii_alphabetic() { 0 } else { 1 }, ch);
+            }
+        }
+    }
+
+    fn owned_word() -> (Fixture, Editor) {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("앞😀 ", 0);
+        editor.type_captured(fixture.handle, "dkssud hello ");
+        editor.settle_capture(fixture.handle);
+        editor.cursor = "앞😀 ".encode_utf16().count() + 1;
+        (fixture, editor)
+    }
+
+    #[test]
+    fn historical_cycle_cancel_and_confirm_replay_exact_native_edits() {
+        let (fixture, mut editor) = owned_word();
+        let original = editor.text();
+        let lexicon = fixture._dir.path().join("lexicon.json");
+        let before = std::fs::read(&lexicon).ok();
+        let open = editor.prepare(fixture.handle, "open");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        assert_eq!(std::fs::read(&lexicon).ok(), before, "open never learns");
+        let cycle = editor.prepare(fixture.handle, "cycle");
+        editor.apply_recent(&cycle);
+        assert_status(&editor.ack(fixture.handle, &cycle), "accepted");
+        let cancel = editor.prepare(fixture.handle, "cancel");
+        editor.apply_recent(&cancel);
+        assert_status(&editor.ack(fixture.handle, &cancel), "accepted");
+        assert_eq!(editor.text(), original);
+        assert!(editor.marked.is_none());
+        assert_eq!(editor.cursor, "앞😀 안녕".encode_utf16().count());
+        assert_eq!(std::fs::read(&lexicon).ok(), before, "cancel never learns");
+
+        editor.cursor -= 1;
+        let open = editor.prepare(fixture.handle, "open");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        let confirm = editor.prepare(fixture.handle, "confirm");
+        editor.apply_recent(&confirm);
+        assert_status(&editor.ack(fixture.handle, &confirm), "accepted");
+        assert_eq!(editor.text(), "앞😀 dkssud hello ");
+        assert!(editor.marked.is_none());
+        assert_eq!(editor.cursor, "앞😀 dkssud".encode_utf16().count());
+        let saved =
+            std::fs::read(&lexicon).expect("changed acknowledged confirmation persists learning");
+        assert_ne!(Some(&saved), before.as_ref());
+        assert_status(&editor.ack(fixture.handle, &confirm), "rejected");
+        assert_eq!(
+            std::fs::read(&lexicon).unwrap(),
+            saved,
+            "replay cannot learn twice"
+        );
+        let path = CString::new(fixture._dir.path().to_string_lossy().as_bytes()).unwrap();
+        let reopened = ts_new(path.as_ptr());
+        assert!(!reopened.is_null());
+        unsafe { ts_free(reopened) };
+        assert_eq!(
+            std::fs::read(&lexicon).unwrap(),
+            saved,
+            "loading must preserve saved evidence"
+        );
+    }
+
+    #[test]
+    fn full_loop_confirmation_does_not_persist_correction_evidence() {
+        let (fixture, mut editor) = owned_word();
+        let original = editor.text();
+        let lexicon = fixture._dir.path().join("lexicon.json");
+        let before = std::fs::read(&lexicon).ok();
+        let open = editor.prepare(fixture.handle, "cycle");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        for _ in 0..4 {
+            let cycle = editor.prepare(fixture.handle, "cycle");
+            editor.apply_recent(&cycle);
+            assert_status(&editor.ack(fixture.handle, &cycle), "accepted");
+            if editor.text() == original {
+                break;
+            }
+        }
+        assert_eq!(
+            editor.text(),
+            original,
+            "supported renderings form a bounded cycle"
+        );
+        let confirm = editor.prepare(fixture.handle, "confirm");
+        editor.apply_recent(&confirm);
+        assert_status(&editor.ack(fixture.handle, &confirm), "accepted");
+        assert_eq!(std::fs::read(&lexicon).ok(), before);
+        assert!(editor.marked.is_none());
+    }
+
+    #[test]
+    fn historical_pending_and_open_block_ordinary_bypasses() {
+        let (fixture, mut editor) = owned_word();
+        let edit = editor.prepare(fixture.handle, "open");
+        let before = editor.text();
+        for acknowledged in [false, true] {
+            if acknowledged {
+                editor.apply_recent(&edit);
+                assert_status(&editor.ack(fixture.handle, &edit), "accepted");
+            }
+            assert_eq!(call_at(fixture.handle, 0, 'x', Some("mismatch"), 0), "1");
+            assert_eq!(toggle_at(fixture.handle, None, -1), "1");
+            assert_eq!(result(ts_end_composition(fixture.handle)), "1");
+            assert_eq!(ts_paused(fixture.handle), 0);
+        }
+        assert_ne!(editor.text(), before);
+        assert_eq!(editor.text(), "앞😀 dkssud hello ");
+    }
+
+    #[test]
+    fn stale_ack_cannot_settle_or_clear_a_newer_pending_edit() {
+        let (fixture, mut editor) = owned_word();
+        let first = editor.prepare(fixture.handle, "cycle");
+        editor.apply_recent(&first);
+        assert_status(&editor.ack(fixture.handle, &first), "accepted");
+        let cancel = editor.prepare(fixture.handle, "cancel");
+        editor.apply_recent(&cancel);
+        assert_status(&editor.ack(fixture.handle, &cancel), "accepted");
+        editor.cursor -= 1;
+        let newer = editor.prepare(fixture.handle, "cycle");
+        assert_status(&newer, "edit");
+        assert_ne!(string_field(&first, "id"), string_field(&newer, "id"));
+        assert_status(&editor.ack(fixture.handle, &first), "rejected");
+        assert_eq!(call_at(fixture.handle, 0, 'x', None, -1), "1");
+        editor.apply_recent(&newer);
+        assert_status(&editor.ack(fixture.handle, &newer), "accepted");
+        assert_eq!(editor.text(), "앞😀 dkssud hello ");
+    }
+
+    #[test]
+    fn same_handle_engine_reload_never_reuses_capture_or_edit_receipts() {
+        let dir = TempDir::new();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            br#"{"languages":["en","ko"],"returnConfirmsOnly":true}"#,
+        )
+        .unwrap();
+        let set_stamp = |seconds| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&settings)
+                .unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        set_stamp(0);
+        let fixture = Fixture::from_dir(dir);
+        enable_recent(fixture.handle);
+        let mut old_editor = Editor::new("", 0);
+        old_editor.type_known(fixture.handle, "dkssud");
+        old_editor.apply(&result(ts_end_composition(fixture.handle)));
+        let old_capture = old_editor.settle_capture(fixture.handle).unwrap();
+        old_editor.cursor = 1;
+        let old_edit = old_editor.prepare(fixture.handle, "cycle");
+        old_editor.apply_recent(&old_edit);
+        // Leave this old edit pending. Its exact postflight will match the fresh edit below.
+        let old_ack = format!(
+            "{{\"type\":\"ack\",\"id\":{},\"snapshot\":{}}}",
+            quoted(string_field(&old_edit, "id")),
+            old_editor.snapshot()
+        );
+
+        set_stamp(2);
+        ts_activate(fixture.handle, std::ptr::null());
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_known(fixture.handle, "dkssud");
+        editor.apply(&result(ts_end_composition(fixture.handle)));
+        let fresh_capture = wire(fixture.handle, r#"{"type":"capture"}"#);
+        assert_status(&fresh_capture, "capture");
+        assert_ne!(
+            string_field(&old_capture, "id"),
+            string_field(&fresh_capture, "id")
+        );
+        let stale_capture_ack = format!(
+            "{{\"type\":\"capture_ack\",\"id\":{},\"stage\":\"word\",\"observation\":{{\"range\":{},\"text\":\"안녕\",\"selected\":{},\"marked\":null}}}}",
+            quoted(string_field(&old_capture, "id")),
+            range_json(0, 2),
+            range_json(2, 0)
+        );
+        assert_status(&wire(fixture.handle, &stale_capture_ack), "rejected");
+        assert_eq!(wire(fixture.handle, r#"{"type":"capture"}"#), fresh_capture);
+        editor.settle_capture(fixture.handle);
+        editor.cursor = 1;
+        let fresh_edit = editor.prepare(fixture.handle, "cycle");
+        assert_status(&fresh_edit, "edit");
+        assert_ne!(
+            string_field(&old_edit, "id"),
+            string_field(&fresh_edit, "id")
+        );
+        editor.apply_recent(&fresh_edit);
+        assert_eq!(
+            editor.snapshot(),
+            old_editor.snapshot(),
+            "only receipt identity differs"
+        );
+        assert_status(&wire(fixture.handle, &old_ack), "rejected");
+        assert_eq!(call_at(fixture.handle, 0, 'x', None, -1), "1");
+        assert_status(&editor.ack(fixture.handle, &fresh_edit), "accepted");
+        let cancel = editor.prepare(fixture.handle, "cancel");
+        editor.apply_recent(&cancel);
+        assert_status(&editor.ack(fixture.handle, &cancel), "accepted");
+        assert_eq!(editor.text(), "안녕");
+        assert!(editor.marked.is_none());
+    }
+
+    #[test]
+    fn historical_receipts_fail_closed_without_native_success_or_learning() {
+        for failure in ["missing", "wrong_id", "bad_postflight", "null_postflight"] {
+            let (fixture, mut editor) = owned_word();
+            let lexicon = fixture._dir.path().join("lexicon.json");
+            let before = std::fs::read(&lexicon).ok();
+            let edit = editor.prepare(fixture.handle, "open");
+            assert_status(&edit, "edit");
+            let request = match failure {
+                "missing" => {
+                    ts_discard(fixture.handle);
+                    format!(
+                        "{{\"type\":\"ack\",\"id\":{},\"snapshot\":null}}",
+                        quoted(string_field(&edit, "id"))
+                    )
+                }
+                "wrong_id" => format!(
+                    "{{\"type\":\"ack\",\"id\":\"99999\",\"snapshot\":{}}}",
+                    editor.snapshot()
+                ),
+                "bad_postflight" => format!(
+                    "{{\"type\":\"ack\",\"id\":{},\"snapshot\":{}}}",
+                    quoted(string_field(&edit, "id")),
+                    editor.snapshot()
+                ),
+                _ => format!(
+                    "{{\"type\":\"ack\",\"id\":{},\"snapshot\":null}}",
+                    quoted(string_field(&edit, "id"))
+                ),
+            };
+            assert_status(&wire(fixture.handle, &request), "rejected");
+            assert_eq!(
+                std::fs::read(&lexicon).ok(),
+                before,
+                "failed receipt cannot learn"
+            );
+            ts_discard(fixture.handle);
+            editor.marked = None;
+            assert_status(&editor.prepare(fixture.handle, "open"), "none");
+        }
+    }
+
+    #[test]
+    fn historical_selection_edges_changed_text_and_unknown_origin_refuse() {
+        for failure in ["selection", "start", "end", "changed", "foreign_mark"] {
+            let (fixture, mut editor) = owned_word();
+            let start = "앞😀 ".encode_utf16().count();
+            match failure {
+                "start" => editor.cursor = start,
+                "end" => editor.cursor = start + 2,
+                "changed" => editor.units[start] = '앗' as u16,
+                "foreign_mark" => editor.marked = Some(start..start + 2),
+                "selection" => editor.selected_length = 1,
+                _ => {}
+            }
+            let snapshot = editor.snapshot();
+            let before = editor.text();
+            let reply = wire(
+                fixture.handle,
+                &format!("{{\"type\":\"prepare\",\"action\":\"open\",\"snapshot\":{snapshot}}}"),
+            );
+            assert!(!reply.contains("\"status\":\"edit\""), "{failure}: {reply}");
+            assert_eq!(editor.text(), before);
+        }
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("prefix ", 0);
+        editor.type_unknown(fixture.handle, "dkssud ");
+        assert_status(&wire(fixture.handle, r#"{"type":"capture"}"#), "none");
+        editor.cursor -= 2;
+        assert_status(&editor.prepare(fixture.handle, "open"), "none");
+    }
+
+    #[test]
+    fn capture_requires_exact_actual_word_receipt_and_observed_host_boundary() {
+        for failure in ["null", "text", "range", "mark", "id", "stage"] {
+            let fixture = Fixture::new();
+            enable_recent(fixture.handle);
+            let mut editor = Editor::new("prefix ", 0);
+            editor.type_known(fixture.handle, "dkssud");
+            let (before, origin) = editor.before_window();
+            let ordinary = call_at(fixture.handle, 1, ' ', Some(&before), origin);
+            assert!(!editor.apply(&ordinary));
+            let capture = wire(fixture.handle, r#"{"type":"capture"}"#);
+            assert_status(&capture, "capture");
+            assert_eq!(string_field(&capture, "stage"), "word");
+            let id = if failure == "id" {
+                "99999"
+            } else {
+                string_field(&capture, "id")
+            };
+            let stage = if failure == "stage" {
+                "boundary"
+            } else {
+                "word"
+            };
+            let observation = if failure == "null" {
+                "null".into()
+            } else {
+                format!(
+                    "{{\"range\":{},\"text\":{},\"selected\":{},\"marked\":{}}}",
+                    range_json(if failure == "range" { 8 } else { 7 }, 2),
+                    quoted(if failure == "text" {
+                        "안뇽"
+                    } else {
+                        "안녕"
+                    }),
+                    range_json(9, 0),
+                    if failure == "mark" {
+                        range_json(7, 2)
+                    } else {
+                        "null".into()
+                    }
+                )
+            };
+            let ack = format!(
+                "{{\"type\":\"capture_ack\",\"id\":{},\"stage\":{},\"observation\":{observation}}}",
+                quoted(id),
+                quoted(stage)
+            );
+            assert_status(&wire(fixture.handle, &ack), "rejected");
+            ts_discard(fixture.handle);
+            editor.cursor = 8;
+            assert_status(&editor.prepare(fixture.handle, "cycle"), "none");
+        }
+
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_captured(fixture.handle, "dkssud ");
+        let capture = wire(fixture.handle, r#"{"type":"capture"}"#);
+        assert_eq!(string_field(&capture, "stage"), "boundary");
+        let ack = format!(
+            "{{\"type\":\"capture_ack\",\"id\":{},\"stage\":\"boundary\",\"observation\":null}}",
+            quoted(string_field(&capture, "id"))
+        );
+        assert_status(&wire(fixture.handle, &ack), "rejected");
+        editor.cursor = 1;
+        assert_status(&editor.prepare(fixture.handle, "cycle"), "none");
+    }
+
+    #[test]
+    fn invalid_snapshot_coordinates_and_bounds_never_authorize_an_editor_mutation() {
+        for failure in [
+            "negative",
+            "overflow",
+            "outside_document",
+            "oversized",
+            "wrong_type",
+        ] {
+            let (fixture, editor) = owned_word();
+            let before = editor.text();
+            let lexicon = fixture._dir.path().join("lexicon.json");
+            let saved = std::fs::read(&lexicon).ok();
+            let snapshot = match failure {
+                "negative" => editor.snapshot().replace("\"start\":0", "\"start\":-1"),
+                "overflow" => format!("{{\"document_length\":9223372036854775807,\"start\":9223372036854775807,\"text\":\"aa\",\"selected\":{},\"marked\":null}}", range_json(i64::MAX, 0)),
+                "outside_document" => editor.snapshot().replace(&format!("\"document_length\":{}", editor.units.len()), "\"document_length\":1"),
+                "wrong_type" => editor.snapshot().replace("\"start\":0", "\"start\":\"0\""),
+                _ => format!("{{\"document_length\":4099,\"start\":0,\"text\":{},\"selected\":{},\"marked\":null}}", quoted(&"x".repeat(4099)), range_json(1, 0)),
+            };
+            let reply = wire(
+                fixture.handle,
+                &format!("{{\"type\":\"prepare\",\"action\":\"cycle\",\"snapshot\":{snapshot}}}"),
+            );
+            assert!(
+                reply.contains("\"status\":\"rejected\"") || reply.contains("\"status\":\"error\""),
+                "{failure}: {reply}"
+            );
+            assert_eq!(editor.text(), before);
+            assert_eq!(std::fs::read(&lexicon).ok(), saved);
+        }
+    }
+
+    #[test]
+    fn secure_discard_of_ordinary_correction_does_not_finalize_or_persist_it() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("prefix ", 0);
+        editor.type_known(fixture.handle, "dkssud");
+        editor.press_known(fixture.handle, 3, '\0');
+        let lexicon = fixture._dir.path().join("lexicon.json");
+        let saved = std::fs::read(&lexicon).ok();
+        let before = editor.text();
+        ts_discard(fixture.handle);
+        assert_eq!(editor.text(), before, "discard emits no native edit");
+        assert_eq!(
+            std::fs::read(&lexicon).ok(),
+            saved,
+            "discard does not finalize correction"
+        );
+        assert_eq!(result(ts_end_composition(fixture.handle)), "1");
+        assert_status(&wire(fixture.handle, r#"{"type":"capture"}"#), "none");
+        assert_eq!(std::fs::read(&lexicon).ok(), saved);
+    }
+
+    #[test]
+    fn exact_wire_limit_and_unterminated_oversize_are_bounded() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let capture = r#"{"type":"capture"}"#;
+        let exact = format!(
+            "{}{capture}",
+            " ".repeat(tacit_core::session::RECENT_WIRE_LIMIT - capture.len())
+        );
+        assert_status(&wire(fixture.handle, &exact), "none");
+        let unterminated = vec![b' '; tacit_core::session::RECENT_WIRE_LIMIT + 1];
+        assert_status(
+            &result(ts_reconversion(
+                fixture.handle,
+                unterminated.as_ptr().cast(),
+            )),
+            "error",
+        );
+    }
+
+    #[test]
+    fn nonzero_document_origin_and_policy_aware_idle_gestures_use_the_same_exports() {
+        let fixture = Fixture::new();
+        let app = CString::new("Code.exe").unwrap();
+        ts_activate(fixture.handle, app.as_ptr());
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("prefix ", 1 << 34);
+        editor.type_captured(fixture.handle, "dkssud later ");
+        editor.settle_capture(fixture.handle);
+        editor.cursor = "prefix ".encode_utf16().count() + 1;
+        let before = editor.text();
+        let plain = editor.prepare(fixture.handle, "open");
+        assert_status(&plain, "rejected");
+        assert!(plain.contains("escape_to_app"));
+        assert_eq!(editor.text(), before);
+        let shifted = editor.prepare(fixture.handle, "cycle");
+        editor.apply_recent(&shifted);
+        assert_status(&editor.ack(fixture.handle, &shifted), "accepted");
+        assert_eq!(editor.text(), "prefix dkssud later ");
+        assert_eq!(editor.marked, Some(7..13));
+        assert_eq!(editor.cursor, 13);
+        let confirm = editor.prepare(fixture.handle, "confirm");
+        editor.apply_recent(&confirm);
+        assert_status(&editor.ack(fixture.handle, &confirm), "accepted");
+        assert_eq!(editor.text(), "prefix dkssud later ");
+    }
+
+    #[test]
+    fn historical_wire_rejects_malformed_null_utf8_oversize_and_unknown_fields() {
+        for input in [
+            Some(b"{".as_slice()),
+            Some(br#"{"type":"capture","extra":true}"#.as_slice()),
+            Some(br#"{"type":"unknown"}"#.as_slice()),
+            Some(&[0xff]),
+            None,
+        ] {
+            let (fixture, editor) = owned_word();
+            let input = input.map(|bytes| CString::new(bytes).unwrap());
+            let pointer = input.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+            assert_status(&result(ts_reconversion(fixture.handle, pointer)), "error");
+            assert_status(&editor.prepare(fixture.handle, "open"), "none");
+        }
+        let (fixture, editor) = owned_word();
+        assert_status(&wire(fixture.handle, &" ".repeat(64 * 1024 + 1)), "error");
+        assert_status(&editor.prepare(fixture.handle, "open"), "none");
+        assert_status(
+            &wire(std::ptr::null_mut(), r#"{"type":"capture"}"#),
+            "error",
+        );
+        assert_eq!(result(ts_end_composition(std::ptr::null_mut())), "0");
+        ts_discard(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn end_composition_uses_saved_origin_and_discard_cannot_capture_or_learn() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("prefix ", 0);
+        editor.type_known(fixture.handle, "dkssud");
+        editor.apply(&result(ts_end_composition(fixture.handle)));
+        assert_eq!(editor.text(), "prefix 안녕");
+        editor.settle_capture(fixture.handle);
+        editor.cursor -= 1;
+        let open = editor.prepare(fixture.handle, "open");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        let lexicon = fixture._dir.path().join("lexicon.json");
+        let before = std::fs::read(&lexicon).ok();
+        ts_discard(fixture.handle);
+        assert_eq!(std::fs::read(&lexicon).ok(), before);
+        assert_eq!(result(ts_end_composition(fixture.handle)), "1");
+        assert_status(&wire(fixture.handle, r#"{"type":"capture"}"#), "none");
+    }
+
+    #[test]
+    fn immediate_flip_capture_keeps_occurrence_but_uses_a_fresh_boundary_receipt() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_captured(fixture.handle, "dkssud ");
+        let committed = editor.settle_capture(fixture.handle).unwrap();
+        let replay = format!(
+            "{{\"type\":\"capture_ack\",\"id\":{},\"stage\":\"boundary\",\"observation\":null}}",
+            quoted(string_field(&committed, "id"))
+        );
+        assert_status(&wire(fixture.handle, &replay), "rejected");
+        editor.press_known(fixture.handle, 3, '\0');
+        let flipped = editor.settle_capture(fixture.handle).unwrap();
+        assert_eq!(
+            string_field(&committed, "occurrence"),
+            string_field(&flipped, "occurrence")
+        );
+        assert_ne!(string_field(&committed, "id"), string_field(&flipped, "id"));
+        assert_eq!(string_field(&flipped, "stage"), "boundary");
+        editor.cursor = 1;
+        let open = editor.prepare(fixture.handle, "open");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        assert_eq!(editor.text(), "안녕 ");
+        assert_eq!(editor.marked, Some(0..2));
+    }
+
     #[test]
     fn replay_rejects_unexpected_command_tags() {
         let mut editor = Editor::new("", 0);
@@ -495,6 +1274,50 @@ mod tests {
         assert!(out.starts_with('1'), "{out:?}");
         assert_eq!(editor.text(), "안녕");
         assert_eq!(ts_paused(fixture.handle), 0);
+    }
+
+    #[test]
+    fn reconversion_boundary_reopens_an_earlier_word_through_real_exports() {
+        let fixture = Fixture::new();
+        let prefix = "앞😀 ";
+        let mut editor = Editor::new(prefix, 0);
+        enable_recent(fixture.handle);
+        editor.type_captured(fixture.handle, "dkssud ");
+        assert_eq!(editor.text(), format!("{prefix}안녕 "));
+        assert!(editor.marked.is_none());
+        editor.type_captured(fixture.handle, "hello ");
+        editor.settle_capture(fixture.handle);
+        assert_eq!(editor.text(), format!("{prefix}안녕 hello "));
+        assert!(editor.marked.is_none());
+
+        // Move the real editor caret, not a fabricated before-caret string.
+        let start = prefix.encode_utf16().count();
+        editor.cursor = start + 1;
+        // Idle cycle is the native Shift+Esc request, not an ordinary ts_key fallback.
+        let reply = editor.prepare(fixture.handle, "cycle");
+        assert_status(&reply, "edit");
+        editor.apply_recent(&reply);
+        assert_status(&editor.ack(fixture.handle, &reply), "accepted");
+
+        let marked = start..start + "dkssud".encode_utf16().count();
+        assert_eq!(
+            editor.marked,
+            Some(marked.clone()),
+            "the replayed native mark must cover only the earlier word"
+        );
+        assert_eq!(
+            String::from_utf16(&editor.units[marked.clone()]).unwrap(),
+            "dkssud"
+        );
+        assert_eq!(
+            editor.text(),
+            format!("{prefix}dkssud hello "),
+            "the length-changing correction must retain the exact suffix"
+        );
+        assert_eq!(
+            editor.cursor, marked.end,
+            "the caret must end before the retained delimiter, not after the suffix"
+        );
     }
 
     #[test]

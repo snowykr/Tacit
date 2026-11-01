@@ -481,6 +481,168 @@ fn flip_only_applies_to_the_word_before_the_caret() {
 }
 
 #[test]
+fn reconversion_boundary_reopens_an_earlier_word_without_replacing_its_suffix() {
+    use tacit_core::session::{
+        CaptureObservation, CaptureStage, RecentAction, RecentEditAction, RecentRange, RecentReply,
+        RecentRequest, Snapshot,
+    };
+
+    fn acknowledge(r: &mut Rig) {
+        let RecentReply::Capture {
+            id,
+            range,
+            text,
+            boundary,
+            stage,
+            ..
+        } = r.session.recent_request(RecentRequest::Capture)
+        else {
+            panic!("missing capture")
+        };
+        let length = range.length
+            + if stage == CaptureStage::Boundary {
+                boundary.encode_utf16().count() as i64
+            } else {
+                0
+            };
+        let read_range = Range {
+            location: range.location as usize,
+            length: length as usize,
+        };
+        assert_eq!(
+            r.field
+                .text_in(Range {
+                    location: range.location as usize,
+                    length: range.length as usize,
+                })
+                .as_deref(),
+            Some(text.as_str())
+        );
+        let observation = CaptureObservation {
+            range: RecentRange {
+                location: range.location,
+                length,
+            },
+            text: r.field.text_in(read_range).unwrap(),
+            selected: RecentRange {
+                location: r.field.cursor as i64,
+                length: 0,
+            },
+            marked: None,
+        };
+        assert_eq!(
+            r.session.recent_request(RecentRequest::CaptureAck {
+                id,
+                stage,
+                observation: Some(observation),
+            }),
+            RecentReply::Accepted
+        );
+    }
+
+    fn snapshot(r: &Rig) -> Snapshot {
+        let mark = r.field.marked_range();
+        Snapshot {
+            document_length: r.text().encode_utf16().count() as i64,
+            start: 0,
+            text: r.text(),
+            selected: RecentRange {
+                location: r.field.cursor as i64,
+                length: 0,
+            },
+            marked: (mark.location != NOT_FOUND).then_some(RecentRange {
+                location: mark.location as i64,
+                length: mark.length as i64,
+            }),
+        }
+    }
+
+    let mut r = Rig::new("reconversion-boundary");
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::Enable { enabled: true }),
+        RecentReply::Accepted
+    );
+    let prefix = "앞😀 ";
+    r.field.insert_text(prefix, None);
+    for keys in ["dkssud", "hello"] {
+        r.type_(keys);
+        assert!(!r.key(Key::Printable(' ')));
+        acknowledge(&mut r);
+        r.field.insert_text(" ", None);
+        acknowledge(&mut r);
+    }
+    assert_eq!(r.text(), format!("{prefix}안녕 hello "));
+    assert!(!r.composing());
+
+    // A same-field click moves the collapsed caret inside the first committed word.
+    let start = prefix.encode_utf16().count();
+    r.field.cursor = start + 1;
+    assert_eq!(
+        r.field.selected_range(),
+        Range {
+            location: start + 1,
+            length: 0,
+        }
+    );
+    let RecentReply::Edit {
+        id,
+        action,
+        range,
+        text,
+        ..
+    } = r.session.recent_request(RecentRequest::Prepare {
+        action: RecentAction::Cycle,
+        snapshot: snapshot(&r),
+    })
+    else {
+        panic!("Shift+Esc must reopen the earlier owned word")
+    };
+    assert_eq!(action, RecentEditAction::Mark);
+    // FakeTextField has no ranged-mark method. Replay that exact replacement at its origin,
+    // then mark the inserted word; the separate strict document tests do this atomically.
+    r.field.insert_text(
+        "",
+        Some(Range {
+            location: range.location as usize,
+            length: range.length as usize,
+        }),
+    );
+    r.field.set_marked_text(&text);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::Ack {
+            id,
+            snapshot: Some(snapshot(&r)),
+        }),
+        RecentReply::Accepted
+    );
+
+    let marked = Range {
+        location: start,
+        length: "dkssud".encode_utf16().count(),
+    };
+    assert_eq!(
+        r.field.marked_range(),
+        marked,
+        "only the reopened word is marked"
+    );
+    assert_eq!(r.field.text_in(marked).as_deref(), Some("dkssud"));
+    assert_eq!(
+        r.text(),
+        format!("{prefix}dkssud hello "),
+        "the later word and both spaces must survive the length change"
+    );
+    assert_eq!(
+        r.field.selected_range(),
+        Range {
+            location: marked.end(),
+            length: 0,
+        },
+        "the collapsed caret belongs at the reopened word end, before its delimiter"
+    );
+}
+
+#[test]
 fn esc_passes_through_when_text_cannot_be_verified() {
     let mut r = Rig::new("unreadable");
     r.field.readable = false;

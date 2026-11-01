@@ -130,7 +130,22 @@ cargo run -p tacit-tip --example richedit_lab -- --ms
 **A:** This is by design. Registering under the English (US) layout prevents Windows from clipping multi-syllable Korean words in legacy IMM32 software like KakaoTalk.
 
 ### Q: Pressing Esc right after typing a word doesn't flip it.
-**A:** Post-commit undo/flip requires that the host application permits the input method to inspect preceding text. Terminals or sandboxed input boxes that deny caret-reading permissions pass `Esc` straight to the app.
+**A:** Post-commit undo/flip requires that the host application permits the input method to inspect preceding text. Terminals or sandboxed input boxes that deny caret-reading permissions pass `Esc` straight to the app. This adjacent-word behavior is distinct from macOS recent-word reconversion below.
+
+### Q: On macOS, how do I reconvert an earlier word under the caret?
+**A:** Move the caret **strictly inside** a recent, unchanged whole word typed through Tacit in the same input session, with no text selected or other composition open. Press `Esc` where app policy permits, or `Shift + Esc`. The word changes to the next distinct English/Korean-family reading and only that word is marked. While it is marked:
+- `Shift + Esc` cycles supported readings.
+- `Enter` confirms without inserting a newline.
+- Plain `Esc` cancels and restores the exact word shown before opening.
+
+Both confirmation and cancellation put the caret at the resulting word end, **before the existing space, punctuation or later text**. Other keys first confirm safely, then run once. If that confirmation cannot be validated, the event is consumed and uncertain history is discarded rather than applying another edit.
+
+### Q: Why won't an earlier macOS word reopen, or why did its history disappear?
+**A:** Only a bounded set of recent Tacit-owned English, Korean and supported English+Korean whole-word occurrences is retained. Pasted/preexisting words, changed words, completions, split fragments and Japanese historical reconversion are excluded. A caret at a word edge or on a delimiter, a selection, or no distinct alternative also prevents reopening. Other platforms' historical behavior and ordinary Japanese input are unchanged.
+
+The host must support documented public InputMethodKit document access, exact text reads and ranged marking/replacement with stable document-relative UTF-16 coordinates. Secure fields, unsupported clients, unknown read origins, incomplete reads or failed checks refuse this feature while preserving ordinary typing; there is no setting that bypasses these checks. Same-field navigation alone can preserve history, but observed edits, field/session changes, reset, pause/policy changes, secure input or uncertain coordinates conservatively invalidate it. Matching text later does not restore ownership.
+
+The original-input provenance is bounded, memory-only, and never saved or logged. Changed confirmation learns only after native acknowledgement; cancellation or failure does not learn. A failed postflight check stops further historical edits and learning without speculative rollback. IMK does not provide universal revisions or atomic compare-and-apply: invisible same-text replacements and clients violating the documented contract are outside the guarantee, and postflight checks cannot undo damage from such clients. See [Architecture](architecture.md#recent-committed-word-reconversion-macos) for the boundaries.
 
 ### Q: The Hangul key (language switch) or Alt+Hangul (pause) doesn't respond.
 **A:** On certain laptop keyboards, the Hangul key sends Right Alt (`VK_RMENU`). To fix it, open the dashboard's **Keys** (키) tab, press **Set Han/Eng key**, and hit the key you actually use — or set `"hangulKey"` in `settings.json` directly (for example `"RAlt"`). On macOS, use **Option + Space**. On Linux, use the **Hangul** or **Pause** key.

@@ -28,17 +28,29 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 
 @implementation RecordingClient {
     NSMutableString *_text;
+    NSTextView *_textView;
     NSRange _nativeMarkedRange;
     NSRange _nativeSelection;
     NSRange _lastSubstringRange;
     NSUInteger _selectionReadCount;
     NSUInteger _markedRangeReadCount;
     NSUInteger _substringReadCount;
+    NSUInteger _lengthReadCount;
+    NSUInteger _stringFromRangeReadCount;
     NSUInteger _setMarkedTextCallCount;
     NSUInteger _insertTextCallCount;
     BOOL _coordinatesUnavailable;
+    BOOL _conformingRangeReadEchoes;
+    BOOL _documentAccessSupported;
+    BOOL _ignoreRangedMarkedText;
+    BOOL _ignoreRangedInsertText;
+    BOOL _wrongActualRange;
+    BOOL _partialDocumentReads;
     BOOL _insideInsertCallback;
+    BOOL _insideMarkedTextCallback;
     void (^_insertTextCallback)(void);
+    void (^_markedTextCallback)(void);
+    void (^_readCallback)(void);
 }
 
 - (instancetype)initWithText:(NSString *)text {
@@ -46,7 +58,40 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     _nativeMarkedRange = RecordingNoRange();
     _nativeSelection = NSMakeRange(_text.length, 0);
     _lastSubstringRange = RecordingNoRange();
+    _documentAccessSupported = YES;
     return self;
+}
+
+- (instancetype)initWithTextViewText:(NSString *)text {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "RecordingClient NSTextView initialization requires the main thread\n");
+        abort();
+    }
+    self = [self initWithText:text];
+    [NSApplication sharedApplication];
+    _textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480)];
+    _textView.richText = NO;
+    _textView.allowsUndo = NO;
+    _textView.automaticQuoteSubstitutionEnabled = NO;
+    _textView.automaticDashSubstitutionEnabled = NO;
+    _textView.automaticTextReplacementEnabled = NO;
+    _textView.automaticSpellingCorrectionEnabled = NO;
+    _textView.string = text;
+    [_textView setSelectedRange:NSMakeRange(text.length, 0)];
+    _text = nil;
+    return self;
+}
+
+- (void)requireTextViewMainThread {
+    if (_textView != nil && ![NSThread isMainThread]) {
+        fprintf(stderr, "RecordingClient NSTextView operations require the main thread\n");
+        abort();
+    }
+}
+
+- (NSRange)nativeSelection {
+    [self requireTextViewMainThread];
+    return _textView != nil ? _textView.selectedRange : _nativeSelection;
 }
 
 - (BOOL)conformsToProtocol:(Protocol *)protocol {
@@ -73,11 +118,13 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 }
 
 - (NSString *)documentText {
-    return [_text copy];
+    [self requireTextViewMainThread];
+    return _textView != nil ? [_textView.string copy] : [_text copy];
 }
 
 - (NSRange)nativeMarkedRange {
-    return _nativeMarkedRange;
+    [self requireTextViewMainThread];
+    return _textView != nil ? _textView.markedRange : _nativeMarkedRange;
 }
 
 - (NSUInteger)selectionReadCount {
@@ -90,6 +137,14 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 
 - (NSUInteger)substringReadCount {
     return _substringReadCount;
+}
+
+- (NSUInteger)lengthReadCount {
+    return _lengthReadCount;
+}
+
+- (NSUInteger)stringFromRangeReadCount {
+    return _stringFromRangeReadCount;
 }
 
 - (NSRange)lastSubstringRange {
@@ -108,15 +163,66 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     _coordinatesUnavailable = unavailable;
 }
 
+- (void)setConformingRangeReadEchoes:(BOOL)conforming {
+    _conformingRangeReadEchoes = conforming;
+}
+
+- (void)setDocumentAccessSupported:(BOOL)supported {
+    _documentAccessSupported = supported;
+}
+
+- (void)setIgnoreRangedMarkedText:(BOOL)ignore {
+    _ignoreRangedMarkedText = ignore;
+}
+
+- (void)setIgnoreRangedInsertText:(BOOL)ignore {
+    _ignoreRangedInsertText = ignore;
+}
+
+- (void)setWrongActualRange:(BOOL)wrong {
+    _wrongActualRange = wrong;
+}
+
+- (void)setPartialDocumentReads:(BOOL)partial {
+    _partialDocumentReads = partial;
+}
+
+- (void)setSelection:(NSRange)selection {
+    ValidateRange(selection, self.documentText.length);
+    if (_textView != nil) {
+        [_textView setSelectedRange:selection];
+    } else {
+        _nativeSelection = selection;
+    }
+}
+
 - (void)resetReadCounts {
     _selectionReadCount = 0;
     _markedRangeReadCount = 0;
     _substringReadCount = 0;
+    _lengthReadCount = 0;
+    _stringFromRangeReadCount = 0;
     _lastSubstringRange = RecordingNoRange();
 }
 
 - (void)setInsertTextCallback:(void (^)(void))callback {
     _insertTextCallback = [callback copy];
+}
+
+- (void)setMarkedTextCallback:(void (^)(void))callback {
+    _markedTextCallback = [callback copy];
+}
+
+- (void)setReadCallback:(void (^)(void))callback {
+    _readCallback = [callback copy];
+}
+
+- (void)invokeReadCallback {
+    void (^callback)(void) = _readCallback;
+    _readCallback = nil;
+    if (callback != nil) {
+        callback();
+    }
 }
 
 // This client is in-process, not an NSDistantObject with an IPC connection.
@@ -125,15 +231,21 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 }
 
 - (NSString *)bundleIdentifier {
+    [self invokeReadCallback];
     return @"org.tacit.tests.client";
 }
 
 - (NSRange)selectedRange {
+    [self invokeReadCallback];
+    [self requireTextViewMainThread];
     _selectionReadCount += 1;
     if (_coordinatesUnavailable) {
         return RecordingNoRange();
     }
-    if (_nativeMarkedRange.location != NSNotFound) {
+    if (_textView != nil) {
+        return _textView.selectedRange;
+    }
+    if (!_conformingRangeReadEchoes && _nativeMarkedRange.location != NSNotFound) {
         NSUInteger relative = _nativeSelection.location >= _nativeMarkedRange.location
             ? _nativeSelection.location - _nativeMarkedRange.location
             : 0;
@@ -143,72 +255,151 @@ static void ValidateRange(NSRange range, NSUInteger length) {
 }
 
 - (NSRange)markedRange {
+    [self invokeReadCallback];
+    [self requireTextViewMainThread];
     _markedRangeReadCount += 1;
-    if (_coordinatesUnavailable || _nativeMarkedRange.location == NSNotFound) {
+    if (_coordinatesUnavailable) {
         return RecordingNoRange();
     }
-    return NSMakeRange(0, _nativeMarkedRange.length);
+    if (_textView != nil) {
+        return _textView.markedRange;
+    }
+    if (_nativeMarkedRange.location == NSNotFound) {
+        return RecordingNoRange();
+    }
+    return _conformingRangeReadEchoes ? _nativeMarkedRange : NSMakeRange(0, _nativeMarkedRange.length);
 }
 
 - (BOOL)supportsProperty:(TSMDocumentPropertyTag)property {
-    (void)property;
-    return YES;
+    [self invokeReadCallback];
+    return property != kTSMDocumentSupportDocumentAccessPropertyTag || _documentAccessSupported;
+}
+
+- (NSAttributedString *)readSubstringFromRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    [self invokeReadCallback];
+    [self requireTextViewMainThread];
+    _substringReadCount += 1;
+    _lastSubstringRange = range;
+    if (actualRange != NULL) {
+        *actualRange = RecordingNoRange();
+    }
+    if (_coordinatesUnavailable || !_documentAccessSupported) {
+        return nil;
+    }
+    NSRange returnedRange = range;
+    NSAttributedString *substring;
+    if (_textView == nil && !_conformingRangeReadEchoes && _nativeMarkedRange.location != NSNotFound) {
+        substring = [[NSAttributedString alloc] initWithString:@"wrong host echo"];
+    } else {
+        NSUInteger length = self.documentText.length;
+        if (range.location > length || range.length > length - range.location) {
+            return nil;
+        }
+        if (_textView != nil) {
+            // NSTextView's NSTextInputClient read is the public AppKit equivalent
+            // of IMKTextInput's stringFromRange:actualRange:. Keep its real receipt.
+            returnedRange = RecordingNoRange();
+            substring = [_textView attributedSubstringForProposedRange:range actualRange:&returnedRange];
+        } else {
+            substring = [[NSAttributedString alloc] initWithString:[_text substringWithRange:range]];
+        }
+    }
+    if (substring == nil) {
+        return nil;
+    }
+    if (_partialDocumentReads && substring.length > 0) {
+        substring = [substring attributedSubstringFromRange:NSMakeRange(0, substring.length - 1)];
+        if (returnedRange.location != NSNotFound && returnedRange.length > 0) {
+            returnedRange.length -= 1;
+        }
+    }
+    if (actualRange != NULL) {
+        *actualRange = _wrongActualRange ? RecordingNoRange() : returnedRange;
+    }
+    return substring;
 }
 
 - (NSAttributedString *)attributedSubstringFromRange:(NSRange)range {
-    _substringReadCount += 1;
-    _lastSubstringRange = range;
-    if (_coordinatesUnavailable) {
-        return nil;
-    }
-    if (_nativeMarkedRange.location != NSNotFound) {
-        return [[NSAttributedString alloc] initWithString:@"wrong host echo"];
-    }
-    if (range.location > _text.length || range.length > _text.length - range.location) {
-        return nil;
-    }
-    NSString *substring = [_text substringWithRange:range];
-    return [[NSAttributedString alloc] initWithString:substring];
+    return [self readSubstringFromRange:range actualRange:NULL];
+}
+
+- (NSInteger)length {
+    [self invokeReadCallback];
+    [self requireTextViewMainThread];
+    _lengthReadCount += 1;
+    return _coordinatesUnavailable || !_documentAccessSupported ? NSNotFound : (NSInteger)self.documentText.length;
+}
+
+- (NSString *)stringFromRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    _stringFromRangeReadCount += 1;
+    return [self readSubstringFromRange:range actualRange:actualRange].string;
 }
 
 - (void)setMarkedText:(id)value selectionRange:(NSRange)selectionRange replacementRange:(NSRange)replacementRange {
+    [self requireTextViewMainThread];
     _setMarkedTextCallCount += 1;
-    NSString *text = PlainText(value);
-    NSRange target = replacementRange.location != NSNotFound ? replacementRange :
-        (_nativeMarkedRange.location != NSNotFound ? _nativeMarkedRange : _nativeSelection);
-    ValidateRange(target, _text.length);
-    [_text replaceCharactersInRange:target withString:text];
-    if (text.length == 0) {
-        _nativeMarkedRange = RecordingNoRange();
-    } else {
-        _nativeMarkedRange = NSMakeRange(target.location, text.length);
+    if (_ignoreRangedMarkedText && replacementRange.location != NSNotFound) {
+        return;
     }
+    NSString *text = PlainText(value);
+    NSRange mark = self.nativeMarkedRange;
+    NSRange target = replacementRange.location != NSNotFound ? replacementRange :
+        (mark.location != NSNotFound ? mark : self.nativeSelection);
+    ValidateRange(target, self.documentText.length);
     ValidateRange(selectionRange, text.length);
-    _nativeSelection = NSMakeRange(target.location + selectionRange.location, selectionRange.length);
+    if (_textView != nil) {
+        [_textView setMarkedText:value selectedRange:selectionRange replacementRange:replacementRange];
+    } else {
+        [_text replaceCharactersInRange:target withString:text];
+        _nativeMarkedRange = text.length == 0 ? RecordingNoRange() : NSMakeRange(target.location, text.length);
+        _nativeSelection = NSMakeRange(target.location + selectionRange.location, selectionRange.length);
+    }
+    if (_markedTextCallback != nil && !_insideMarkedTextCallback) {
+        _insideMarkedTextCallback = YES;
+        @try {
+            _markedTextCallback();
+        } @finally {
+            _insideMarkedTextCallback = NO;
+        }
+    }
 }
 
 - (void)insertText:(id)value replacementRange:(NSRange)replacementRange {
-    NSString *text = PlainText(value);
-    NSRange target;
-    if (replacementRange.location != NSNotFound) {
-        target = replacementRange;
-    } else {
-        target = _nativeMarkedRange.location != NSNotFound ? _nativeMarkedRange : _nativeSelection;
-    }
-    ValidateRange(target, _text.length);
-    [_text replaceCharactersInRange:target withString:text];
-    _nativeMarkedRange = RecordingNoRange();
-    _nativeSelection = NSMakeRange(target.location + text.length, 0);
+    [self requireTextViewMainThread];
     _insertTextCallCount += 1;
-
+    if (_ignoreRangedInsertText && replacementRange.location != NSNotFound) {
+        return;
+    }
+    NSString *text = PlainText(value);
+    NSRange mark = self.nativeMarkedRange;
+    NSRange target = replacementRange.location != NSNotFound ? replacementRange :
+        (mark.location != NSNotFound ? mark : self.nativeSelection);
+    ValidateRange(target, self.documentText.length);
+    if (_textView != nil) {
+        [_textView insertText:value replacementRange:replacementRange];
+    } else {
+        [_text replaceCharactersInRange:target withString:text];
+        _nativeMarkedRange = RecordingNoRange();
+        _nativeSelection = NSMakeRange(target.location + text.length, 0);
+    }
     if (_insertTextCallback != nil && !_insideInsertCallback) {
         _insideInsertCallback = YES;
-        _insertTextCallback();
-        _insideInsertCallback = NO;
+        @try {
+            _insertTextCallback();
+        } @finally {
+            _insideInsertCallback = NO;
+        }
     }
 }
 
 - (void)typeText:(NSString *)text {
+    [self requireTextViewMainThread];
+    if (_textView != nil) {
+        // Host typing is a real text-view insertion, not an IMK mutation attempt.
+        // Do not increment IMK counters or trigger fixture IMK callbacks.
+        [_textView insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        return;
+    }
     NSRange target = _nativeMarkedRange.location != NSNotFound ? _nativeMarkedRange : _nativeSelection;
     ValidateRange(target, _text.length);
     [_text replaceCharactersInRange:target withString:text];

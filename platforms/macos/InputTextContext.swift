@@ -98,3 +98,94 @@ struct InputTextContext {
         return NSRange(location: end - length, length: length)
     }
 }
+
+/// The historical wire uses checked document-relative UTF-16 coordinates only.
+struct RecentRange: Codable, Equatable {
+    let location: Int
+    let length: Int
+
+    init?(_ range: NSRange) {
+        guard range.location >= 0, range.location < NSNotFound,
+              range.length >= 0, range.length < NSNotFound - range.location else { return nil }
+        location = range.location
+        length = range.length
+    }
+
+    var native: NSRange? {
+        guard location >= 0, location < NSNotFound, length >= 0,
+              length < NSNotFound - location else { return nil }
+        return NSRange(location: location, length: length)
+    }
+
+    var json: [String: Any] { ["location": location, "length": length] }
+
+    /// NSTextView can report a valid empty mark at the caret after composition ends.
+    /// This is absent, not an active historical mark. Check document bounds when known.
+    static func isAbsentMark(_ range: NSRange, documentLength: Int? = nil) -> Bool {
+        if range.location == NSNotFound {
+            return range.length == 0 || range.length == NSNotFound
+        }
+        guard let _ = RecentRange(range), range.length == 0 else { return false }
+        return documentLength.map { range.location <= $0 } ?? true
+    }
+}
+
+struct RecentSnapshot: Equatable {
+    let documentLength: Int
+    let start: Int
+    let text: String
+    let selected: RecentRange
+    let marked: RecentRange?
+
+    var json: [String: Any] {
+        ["document_length": documentLength, "start": start, "text": text,
+         "selected": selected.json, "marked": marked.map { $0.json as Any } ?? NSNull()]
+    }
+
+    /// Accept only exact reads, or the single-unit expansion required at surrogate edges.
+    /// Never reinterpret a partial read as the requested document window.
+    static func read(documentLength: Int, selected: NSRange, marked: NSRange,
+                     substring: (NSRange, inout NSRange) -> String?) -> RecentSnapshot? {
+        guard documentLength >= 0, documentLength < NSNotFound,
+              let selection = RecentRange(selected), NSMaxRange(selected) <= documentLength else { return nil }
+        let mark: RecentRange?
+        if RecentRange.isAbsentMark(marked, documentLength: documentLength) {
+            mark = nil
+        } else {
+            guard let valid = RecentRange(marked), marked.length > 0,
+                  NSMaxRange(marked) <= documentLength else { return nil }
+            mark = valid
+        }
+        let start = max(0, selected.location - 2048)
+        let end = selected.location + min(2048, documentLength - selected.location)
+        let requested = NSRange(location: start, length: end - start)
+        var actual = NSRange(location: NSNotFound, length: NSNotFound)
+        guard let text = substring(requested, &actual), let _ = RecentRange(actual),
+              actual.location <= start, start - actual.location <= 1,
+              NSMaxRange(actual) >= end, NSMaxRange(actual) - end <= 1,
+              NSMaxRange(actual) <= documentLength, actual.length <= 4098,
+              text.utf16.count == actual.length else { return nil }
+        let units = Array(text.utf16)
+        if actual.location != start {
+            guard units.count >= 2, (0xD800...0xDBFF).contains(units[0]),
+                  (0xDC00...0xDFFF).contains(units[1]) else { return nil }
+        }
+        if NSMaxRange(actual) != end {
+            guard units.count >= 2, (0xD800...0xDBFF).contains(units[units.count - 2]),
+                  (0xDC00...0xDFFF).contains(units[units.count - 1]) else { return nil }
+        }
+        func contains(_ range: NSRange) -> Bool {
+            guard range.location >= actual.location, NSMaxRange(range) <= NSMaxRange(actual) else { return false }
+            let a = range.location - actual.location
+            let b = NSMaxRange(range) - actual.location
+            return (a == 0 || a == units.count || !(0xDC00...0xDFFF).contains(units[a])) &&
+                (b == 0 || b == units.count || !(0xDC00...0xDFFF).contains(units[b]))
+        }
+        guard contains(selected) else { return nil }
+        if let mark = mark {
+            guard let native = mark.native, contains(native) else { return nil }
+        }
+        return RecentSnapshot(documentLength: documentLength, start: actual.location,
+                              text: text, selected: selection, marked: mark)
+    }
+}

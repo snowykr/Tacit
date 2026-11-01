@@ -4,24 +4,58 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Strict, in-memory IMKTextInput client used by ControllerTests.
+/// Strict IMKTextInput client used by ControllerTests. The default is in-memory.
 @interface RecordingClient : NSProxy <IMKTextInput>
 
 - (instancetype)initWithText:(NSString *)text;
+/// Owns a disposable NSTextView (no window, file, or installed input source).
+/// Initialization and all document operations require the NSApplication main thread.
+/// Reads and mutations use the view's real document-relative AppKit mechanics.
+- (instancetype)initWithTextViewText:(NSString *)text NS_SWIFT_NAME(init(textViewText:));
 
 @property(nonatomic, copy, readonly) NSString *documentText;
 @property(nonatomic, readonly) NSRange nativeMarkedRange;
 @property(nonatomic, readonly) NSUInteger selectionReadCount;
 @property(nonatomic, readonly) NSUInteger markedRangeReadCount;
 @property(nonatomic, readonly) NSUInteger substringReadCount;
+@property(nonatomic, readonly) NSUInteger lengthReadCount;
+@property(nonatomic, readonly) NSUInteger stringFromRangeReadCount;
 @property(nonatomic, readonly) NSRange lastSubstringRange;
 @property(nonatomic, readonly) NSUInteger setMarkedTextCallCount;
 @property(nonatomic, readonly) NSUInteger insertTextCallCount;
 
 /// Makes native coordinates unavailable while retaining the client's real internal caret/mark.
 - (void)setCoordinatesUnavailable:(BOOL)unavailable;
+/// Opts into document-relative marked/selection ranges and exact document read echoes.
+/// The default remains the hostile ordinary-composition fixture. NSTextView mode
+/// always uses real document-relative ranges, regardless of this toggle.
+- (void)setConformingRangeReadEchoes:(BOOL)conforming;
+/// Defaults to YES. When NO, document support is denied, length is unavailable,
+/// and document substring reads return nil. Internal contents/caret remain intact.
+- (void)setDocumentAccessSupported:(BOOL)supported NS_SWIFT_NAME(setDocumentAccessSupported(_:));
+/// Silently rejects calls with an explicit replacement range, counting the attempt.
+/// Ordinary NSNotFound replacement calls are unaffected. Both default to NO.
+- (void)setIgnoreRangedMarkedText:(BOOL)ignore NS_SWIFT_NAME(setIgnoreRangedMarkedText(_:));
+- (void)setIgnoreRangedInsertText:(BOOL)ignore NS_SWIFT_NAME(setIgnoreRangedInsertText(_:));
+/// Corrupts only the returned actualRange, leaving the returned string unchanged.
+- (void)setWrongActualRange:(BOOL)wrong NS_SWIFT_NAME(setWrongActualRange(_:));
+/// Returns one fewer UTF-16 unit for nonempty reads, with that shortened actualRange.
+- (void)setPartialDocumentReads:(BOOL)partial NS_SWIFT_NAME(setPartialDocumentReads(_:));
+/// Complete IMK document read contract. In conforming modes, unavailable/invalid
+/// reads return nil and {NSNotFound, NSNotFound}. Substring counters include
+/// stringFromRange calls. length is unavailable when coordinates/access are off.
+- (NSInteger)length;
+- (nullable NSString *)stringFromRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange NS_SWIFT_NAME(string(from:actualRange:));
+- (nullable NSAttributedString *)attributedSubstringFromRange:(NSRange)range;
+/// Simulates same-field caret/selection navigation without changing document contents.
+- (void)setSelection:(NSRange)selection;
 - (void)resetReadCounts;
 - (void)setInsertTextCallback:(void (^ _Nullable)(void))callback;
+/// Runs once on the next capability, identity, range, length, or substring read.
+/// Cleared before invocation so activation during a read cannot recursively trigger it.
+- (void)setReadCallback:(void (^ _Nullable)(void))callback NS_SWIFT_NAME(setReadCallback(_:));
+/// Runs after a nonignored mark. Nested marks do not recursively invoke it.
+- (void)setMarkedTextCallback:(void (^ _Nullable)(void))callback NS_SWIFT_NAME(setMarkedTextCallback(_:));
 
 /// Simulates text inserted by the host after the input method returned false.
 - (void)typeText:(NSString *)text;

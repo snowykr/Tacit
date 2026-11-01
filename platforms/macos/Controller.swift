@@ -9,41 +9,116 @@ private enum Kind: Int32 {
 
 private let noRange = NSRange(location: NSNotFound, length: NSNotFound)
 
+private struct RecentReply: Decodable {
+    let status: String
+    let id: String?
+    let occurrence: String?
+    let range: RecentRange?
+    let text: String?
+    let boundary: String?
+    let stage: String?
+    let action: String?
+    let caret: Int?
+    let reason: String?
+}
+
 @objc(TacitController)
 class TacitController: IMKInputController {
-    // IMK creates a controller per client session. An inactive client's callbacks must not
-    // reset the engine or marked text belonging to another client.
+    // IMK creates a controller per client session, never a shared native transaction.
     private let ime: OpaquePointer? = ts_new(nil)
     private var composition = InputComposition()
+    private var owner: ObjectIdentifier?
+    private var generation: UInt64 = 0
+    private var applying = false
+    private var deferredCommit = false
+    private var historicalOpen = false
+    private var boundaryPending = false
 
     deinit {
         if let ime = ime { ts_free(ime) }
     }
 
+    private struct Session {
+        let owner: ObjectIdentifier
+        let generation: UInt64
+    }
+
+    private func session(_ input: IMKTextInput) -> Session? {
+        let identity = ObjectIdentifier(input as AnyObject)
+        guard owner == identity else { return nil }
+        return Session(owner: identity, generation: generation)
+    }
+
+    private func callbackSession(_ sender: Any?) -> (IMKTextInput, Session)? {
+        guard let identity = owner else { return nil }
+        let token = Session(owner: identity, generation: generation)
+        let input: IMKTextInput
+        if let provided = sender as? IMKTextInput {
+            guard ObjectIdentifier(provided as AnyObject) == identity else { return nil }
+            input = provided
+        } else {
+            guard current(token), let client = self.client() else { return nil }
+            input = client
+        }
+        guard ObjectIdentifier(input as AnyObject) == identity, current(token) else { return nil }
+        return (input, token)
+    }
+
+    /// A stale callback must never tear down the session activated inside that callback.
+    private func current(_ token: Session) -> Bool {
+        guard owner == token.owner, generation == token.generation else { return false }
+        guard !secureInputEnabled() else { discard(); return false }
+        return true
+    }
+
+    private func discard(_ token: Session) {
+        guard owner == token.owner, generation == token.generation else { return }
+        discard()
+    }
+
     override func activateServer(_ sender: Any!) {
-        composition.reset()
-        guard let ime = ime else { return }
-        let client = sender as? IMKTextInput
-        // The rule key of an app is the last part of its bundle id, lowercase ("com.apple.Terminal" -> "terminal").
-        let app = client?.bundleIdentifier().map { String($0.split(separator: ".").last ?? "").lowercased() }
+        discard()
+        owner = nil
+        guard let ime = ime, let input = sender as? IMKTextInput else { return }
+        owner = ObjectIdentifier(input as AnyObject)
+        guard let token = session(input), current(token) else { return }
+        // The rule key is the last component of the application's bundle id.
+        let bundle = input.bundleIdentifier()
+        guard current(token) else { return }
+        let app = bundle.map { String($0.split(separator: ".").last ?? "").lowercased() }
+        let access = hasAccess(input, token)
+        guard let access = access, current(token) else { return }
         ts_activate(ime, app)
+        _ = recent(["type": "enable", "enabled": access])
     }
 
     override func deactivateServer(_ sender: Any!) {
-        commitComposition(sender)
-    }
-
-    override func commitComposition(_ sender: Any!) {
-        // Clear before calling the client: insertText may cause a reentrant commit callback.
-        if let text = composition.takeMarkedText(),
-           let input = (sender as? IMKTextInput) ?? self.client() {
-            input.insertText(text, replacementRange: noRange)
-        }
+        guard let (input, token) = callbackSession(sender) else { return }
+        commitComposition(input)
+        guard owner == token.owner, generation == token.generation else { return }
+        discard()
+        owner = nil
         if let ime = ime { ts_reset(ime) }
     }
 
+    override func commitComposition(_ sender: Any!) {
+        guard let ime = ime, let (input, token) = callbackSession(sender) else { return }
+        if applying {
+            deferredCommit = true
+            return
+        }
+        if historicalOpen {
+            _ = historical("confirm", input)
+            return
+        }
+        // End the bridge-owned composition before native callbacks. Its ordinary I reply
+        // owns the one insertion; reentrant commit is coalesced, never a second insert.
+        guard current(token) else { return }
+        _ = run(ts_end_composition(ime), input, token)
+    }
+
     override func recognizedEvents(_ sender: Any!) -> Int {
-        return Int(NSEvent.EventTypeMask.keyDown.rawValue)
+        Int(NSEvent.EventTypeMask.keyDown.rawValue)
     }
 
     func secureInputEnabled() -> Bool {
@@ -52,18 +127,13 @@ class TacitController: IMKInputController {
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let ime = ime, let event = event, event.type == .keyDown,
-              let client = sender as? IMKTextInput else { return false }
-        // A password field turns on secure event input: nothing typed there is read, counted or learned.
-        if secureInputEnabled() {
-            composition.reset()
-            ts_reset(ime)
-            return false
-        }
-        let before = textBeforeCaret(client)
-        // Option+Space pauses tacit in this text field (macOS has no 한/영 key to catch).
-        if event.modifierFlags.contains(.option), event.keyCode == 49 {
-            return run(ts_toggle_pause(ime, before.text, before.bridgeStart), client)
-        }
+              let input = sender as? IMKTextInput else { return false }
+        // Capture ownership before any client read, and recheck it after every callback.
+        guard let token = session(input), current(token) else { return false }
+        if applying { return true }
+
+        if boundaryPending { acknowledgeCapture(input, boundary: true, token: token) }
+        guard current(token) else { return false }
         var scalar: UInt32 = 0
         var kind = Kind.other
         let mods = event.modifierFlags.intersection([.command, .control, .option])
@@ -76,64 +146,276 @@ class TacitController: IMKInputController {
             default:
                 if let c = event.characters?.unicodeScalars.first, c.value >= 0x20, c.value <= 0x7e {
                     scalar = c.value
-                    let isLetter = (c.value | 0x20) >= 0x61 && (c.value | 0x20) <= 0x7a
-                    kind = isLetter ? .letter : .printable
+                    kind = (c.value | 0x20) >= 0x61 && (c.value | 0x20) <= 0x7a ? .letter : .printable
                 }
             }
         }
-        return run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), client)
-    }
-
-    /// Optional document context; the core supplies any composition owned by this controller.
-    private func textBeforeCaret(_ client: IMKTextInput) -> InputContext {
-        return composition.context {
-            // Document access is optional. NULL context tells the bridge to use its own
-            // composition; an empty string would falsely indicate a move to an empty field.
-            guard client.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)) else {
-                return InputContext(text: nil, start: nil)
+        if historicalOpen {
+            switch kind {
+            case .escape: _ = historical("cancel", input); return true
+            case .cycle: _ = historical("cycle", input); return true
+            case .enter: _ = historical("confirm", input); return true
+            default:
+                // An uncertain termination consumes the original event without dispatching it.
+                guard historical("confirm", input) == .applied else { return true }
             }
-            let context = InputTextContext(selected: client.selectedRange(), marked: client.markedRange())
-            return context.context { client.attributedSubstring(from: $0)?.string }
+        } else if composition.markedText == nil && (kind == .escape || kind == .cycle) {
+            // Core alone owns escape_to_app policy. Idle Cycle is the Shift+Esc opening.
+            switch historical(kind == .cycle ? "cycle" : "open", input) {
+            case .applied, .failed: return true
+            case .none: break
+            }
         }
+        guard current(token), let before = textBeforeCaret(input, token), current(token) else { return false }
+        if event.modifierFlags.contains(.option), event.keyCode == 49 {
+            invalidateHistory()
+            guard current(token) else { return false }
+            return run(ts_toggle_pause(ime, before.text, before.bridgeStart), input, token)
+        }
+        // Navigation alone retains anchors. Observed editing/shortcuts conservatively drop
+        // history rather than trying to rebase external mutations or infer their identity.
+        let navigation = [UInt16(123), 124, 125, 126, 115, 119, 116, 121].contains(event.keyCode)
+        if kind == .delete || (kind == .other && !navigation) || !mods.isEmpty {
+            invalidateHistory()
+        }
+        guard current(token) else { return false }
+        return run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token)
     }
 
-    /// Plays the commands the engine returned and says whether it consumed the key.
-    private func run(_ reply: UnsafeMutablePointer<CChar>?, _ client: IMKTextInput) -> Bool {
+    private func hasAccess(_ input: IMKTextInput, _ token: Session) -> Bool? {
+        guard current(token) else { return nil }
+        let access = input.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag))
+        return current(token) ? access : nil
+    }
+
+    /// Optional ordinary context. Never query unreliable echoes while owning an ordinary mark.
+    private func textBeforeCaret(_ input: IMKTextInput, _ token: Session) -> InputContext? {
+        guard current(token) else { return nil }
+        if composition.markedText != nil { return InputContext(text: nil, start: composition.start) }
+        guard let access = hasAccess(input, token) else { return nil }
+        guard access else {
+            invalidateHistory()
+            return InputContext(text: nil, start: nil)
+        }
+        let selected = input.selectedRange()
+        guard current(token) else { return nil }
+        let marked = input.markedRange()
+        guard current(token) else { return nil }
+        guard let _ = RecentRange(selected) else {
+            invalidateHistory()
+            return InputContext(text: nil, start: nil)
+        }
+        if selected.length != 0 { invalidateHistory() }
+        let context = InputTextContext(selected: selected, marked: marked)
+        let before = context.context { input.attributedSubstring(from: $0)?.string }
+        guard current(token) else { return nil }
+        if before.text == nil { invalidateHistory() }
+        return before
+    }
+
+    private func recent(_ request: [String: Any]) -> RecentReply? {
+        guard let ime = ime, let data = try? JSONSerialization.data(withJSONObject: request),
+              data.count <= 64 * 1024, let json = String(data: data, encoding: .utf8),
+              let reply = ts_reconversion(ime, json) else { return nil }
+        defer { ts_string_free(reply) }
+        let count = strlen(reply)
+        guard count <= 64 * 1024 else { return nil }
+        return try? JSONDecoder().decode(RecentReply.self, from: Data(bytes: reply, count: count))
+    }
+
+    private func invalidateHistory() {
+        historicalOpen = false
+        boundaryPending = false
+        _ = recent(["type": "invalidate"])
+    }
+
+    /// Security/anomaly teardown is deliberately not ordinary reset/finalization/learning.
+    private func discard() {
+        generation &+= 1
+        composition.reset()
+        historicalOpen = false
+        boundaryPending = false
+        deferredCommit = false
+        applying = false
+        if let ime = ime { ts_discard(ime) }
+    }
+
+    private func snapshot(_ input: IMKTextInput, _ token: Session) -> RecentSnapshot? {
+        guard hasAccess(input, token) == true, current(token) else { return nil }
+        let length = input.length()
+        guard current(token) else { return nil }
+        let selected = input.selectedRange()
+        guard current(token) else { return nil }
+        let marked = input.markedRange()
+        guard current(token) else { return nil }
+        let result = RecentSnapshot.read(documentLength: length, selected: selected, marked: marked) {
+            input.string(from: $0, actualRange: &$1)
+        }
+        return current(token) ? result : nil
+    }
+
+    /// No length query on capture: the core supplies the exact word/boundary range.
+    private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) {
+        guard current(token) else { return }
+        guard let capture = recent(["type": "capture"]) else { discard(token); return }
+        guard capture.status == "capture" else { boundaryPending = false; return }
+        guard let id = capture.id, let stage = capture.stage, let word = capture.text,
+              let delimiter = capture.boundary, let range = capture.range?.native,
+              (stage == "boundary") == boundary else { return }
+        boundaryPending = false
+        let extra = boundary ? delimiter.utf16.count : 0
+        guard extra <= 2, range.length <= 1024, range.location < NSNotFound - range.length - extra,
+              hasAccess(input, token) == true, current(token) else { discard(token); return }
+        let requested = NSRange(location: range.location, length: range.length + extra)
+        let selected = input.selectedRange()
+        guard current(token) else { return }
+        let marked = input.markedRange()
+        guard current(token) else { return }
+        var actual = noRange
+        let text = input.string(from: requested, actualRange: &actual)
+        guard current(token) else { return }
+        let observation: [String: Any]?
+        if let text = text, actual == requested, text == word + (boundary ? delimiter : ""),
+           selected == NSRange(location: NSMaxRange(requested), length: 0),
+           RecentRange.isAbsentMark(marked),
+           let selection = RecentRange(selected),
+           let observed = RecentRange(actual) {
+            observation = ["range": observed.json, "text": text, "selected": selection.json, "marked": NSNull()]
+        } else {
+            observation = nil
+        }
+        guard current(token) else { return }
+        let reply = recent(["type": "capture_ack", "id": id, "stage": stage,
+                            "observation": observation.map { $0 as Any } ?? NSNull()])
+        guard reply?.status == "accepted" else {
+            // Navigation before the next event cannot acknowledge this pending occurrence,
+            // but does not destroy older, already acknowledged occurrences. Core removes
+            // only this unacknowledged capture. Changed text/access remains an anomaly.
+            if boundary, reply?.status == "rejected", text == word + delimiter,
+               actual == requested, RecentRange.isAbsentMark(marked),
+               let _ = RecentRange(selected), selected.length == 0 { return }
+            discard(token)
+            return
+        }
+        boundaryPending = stage == "word" && !delimiter.isEmpty
+    }
+
+    private enum HistoricalResult { case none, applied, failed }
+
+    private func historical(_ action: String, _ input: IMKTextInput) -> HistoricalResult {
+        let wasOpen = historicalOpen
+        guard let token = session(input), current(token) else { return wasOpen ? .failed : .none }
+        guard let before = snapshot(input, token), current(token) else {
+            discard(token)
+            return wasOpen ? .failed : .none
+        }
+        guard let proposal = recent(["type": "prepare", "action": action, "snapshot": before.json]) else {
+            discard(token); return .failed
+        }
+        if proposal.status == "none" || proposal.status == "disabled" { return .none }
+        if proposal.status == "rejected" {
+            // A policy refusal is not lost ownership. In particular a following Shift+Esc
+            // must still be able to open the same unchanged occurrence.
+            if !historicalOpen && proposal.reason == "escape_to_app" { return .none }
+            let wasOpen = historicalOpen
+            discard(token)
+            return wasOpen ? .failed : .none
+        }
+        guard proposal.status == "edit", let id = proposal.id, let text = proposal.text,
+              let range = proposal.range?.native, let edit = proposal.action,
+              (edit == "mark" || edit == "insert"), text.utf16.count <= 1024,
+              range.location <= before.documentLength,
+              range.length <= before.documentLength - range.location,
+              proposal.caret == range.location + text.utf16.count,
+              snapshot(input, token) == before, current(token) else { discard(token); return .failed }
+        // The proposal is taken before the client callback; no engine lock spans native calls.
+        applying = true
+        deferredCommit = false
+        composition.reset()
+        if edit == "mark" {
+            input.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: range)
+        } else {
+            historicalOpen = false
+            input.insertText(text, replacementRange: range)
+        }
+        guard current(token) else { return .failed }
+        let after = snapshot(input, token)
+        guard current(token) else { return .failed }
+        let ack = recent(["type": "ack", "id": id, "snapshot": after.map { $0.json as Any } ?? NSNull()])
+        let commit = deferredCommit
+        deferredCommit = false
+        applying = false
+        guard ack?.status == "accepted" else { discard(token); return .failed }
+        historicalOpen = edit == "mark"
+        if commit && historicalOpen {
+            return historical("confirm", input)
+        }
+        return .applied
+    }
+
+    /// Ordinary M/I/B stays separate: it is never a historical replacement fallback.
+    private func run(_ reply: UnsafeMutablePointer<CChar>?, _ input: IMKTextInput, _ token: Session) -> Bool {
         guard let reply = reply else { return false }
         defer { ts_string_free(reply) }
         let out = String(cString: reply)
         let consumed = out.hasPrefix("1")
+        guard current(token) else { return consumed }
+        applying = true
+        deferredCommit = false
         var deleting = 0
         for op in out.dropFirst().split(separator: "\u{1}", omittingEmptySubsequences: true) {
+            guard current(token) else { return consumed }
             let text = String(op.dropFirst())
             switch op.first {
             case "M":
                 let start: Int?
                 if composition.markedText != nil {
                     start = composition.start
-                } else if client.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)) {
-                    start = InputTextContext(selected: client.selectedRange(), marked: client.markedRange()).replacementStart
                 } else {
-                    start = nil
+                    guard let access = hasAccess(input, token) else { return consumed }
+                    if access {
+                        let selected = input.selectedRange()
+                        guard current(token) else { return consumed }
+                        let marked = input.markedRange()
+                        guard current(token) else { return consumed }
+                        start = InputTextContext(selected: selected, marked: marked).replacementStart
+                    } else {
+                        start = nil
+                    }
                 }
+                guard current(token) else { return consumed }
                 composition.mark(text, at: start)
-                client.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0),
-                                     replacementRange: noRange)
-            case "B":
-                deleting = Int(text) ?? 0
+                input.setMarkedText(text, selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: noRange)
+            case "B": deleting = Int(text) ?? 0
             case "I":
                 var range = noRange
                 if deleting > 0 {
-                    let context = InputTextContext(selected: client.selectedRange(), marked: client.markedRange())
+                    let selected = input.selectedRange()
+                    guard current(token) else { return consumed }
+                    let marked = input.markedRange()
+                    guard current(token) else { return consumed }
+                    let context = InputTextContext(selected: selected, marked: marked)
                     range = context.deleting(deleting) ?? noRange
                     deleting = 0
                 }
+                guard current(token) else { return consumed }
                 composition.reset()
-                client.insertText(text, replacementRange: range)
-            default:
-                break
+                input.insertText(text, replacementRange: range)
+                if current(token) {
+                    // An immediate flip already includes its delimiter and starts at boundary.
+                    let capture = recent(["type": "capture"])
+                    if capture?.status == "capture" {
+                        acknowledgeCapture(input, boundary: capture?.stage == "boundary", token: token)
+                    }
+                }
+            default: break
             }
         }
+        guard current(token) else { return consumed }
+        let commit = deferredCommit && composition.markedText != nil
+        deferredCommit = false
+        applying = false
+        if commit { commitComposition(input) }
         return consumed
     }
 }
