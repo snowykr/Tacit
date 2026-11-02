@@ -107,6 +107,7 @@ class TacitController: IMKInputController {
     private var historicalOpen = false
     private var historicalOwnership: HistoricalOwnership?
     private var historyRevision: UInt64 = 0
+    private var dispatchRevision: UInt64 = 0
     private var boundaryPending = false
     private var dualShift = DualShiftGesture()
 
@@ -207,6 +208,7 @@ class TacitController: IMKInputController {
         // End the bridge-owned composition before native callbacks. Its ordinary I reply
         // owns the one insertion; reentrant commit is coalesced, never a second insert.
         guard current(token) else { return }
+        if composition.markedText != nil { dispatchRevision &+= 1 }
         _ = run(ts_end_composition(ime), input, token)
     }
 
@@ -243,7 +245,7 @@ class TacitController: IMKInputController {
             return false
         }
         if applying { return true }
-        if boundaryPending { acknowledgeCapture(input, boundary: true, token: token) }
+        if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) { return current(token) }
         guard current(token) else { return false }
         var scalar: UInt32 = 0
         var kind = Kind.other
@@ -280,6 +282,7 @@ class TacitController: IMKInputController {
         if event.modifierFlags.contains(.option), event.keyCode == 49 {
             invalidateHistory()
             guard current(token) else { return false }
+            dispatchRevision &+= 1
             return run(ts_toggle_pause(ime, before.text, before.bridgeStart), input, token)
         }
         // Navigation alone retains anchors. Observed editing/shortcuts conservatively drop
@@ -289,6 +292,7 @@ class TacitController: IMKInputController {
             invalidateHistory()
         }
         guard current(token) else { return false }
+        dispatchRevision &+= 1
         return run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token)
     }
 
@@ -296,7 +300,7 @@ class TacitController: IMKInputController {
     /// Final modifier release is the only event that can reach this dispatcher.
     private func dispatchCycle(_ input: IMKTextInput, _ token: Session) {
         guard let ime = ime, current(token) else { return }
-        if boundaryPending { acknowledgeCapture(input, boundary: true, token: token) }
+        if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) { return }
         guard current(token) else { return }
         if historicalOpen {
             _ = historical("cycle", input)
@@ -311,6 +315,7 @@ class TacitController: IMKInputController {
         // Preserve the existing adjacent-window cycle when no historical target applies.
         // The core still requires its exact committed text and caret; no target is a no-op.
         guard current(token), let before = textBeforeCaret(input, token), current(token) else { return }
+        dispatchRevision &+= 1
         _ = run(ts_key(ime, Kind.cycle.rawValue, 0, before.text, before.bridgeStart), input, token)
     }
 
@@ -356,6 +361,7 @@ class TacitController: IMKInputController {
     }
 
     private func invalidateHistory() {
+        dispatchRevision &+= 1
         historyRevision &+= 1
         historicalOwnership = nil
         historicalOpen = false
@@ -410,25 +416,32 @@ class TacitController: IMKInputController {
     }
 
     /// No length query on capture: the core supplies the exact word/boundary range.
-    private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) {
-        guard current(token) else { return }
-        guard let capture = recent(["type": "capture"]) else { discard(token); return }
-        guard capture.status == "capture" else { boundaryPending = false; return }
+    /// False stops a superseded caller without discarding its newer same-owner operation.
+    private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) -> Bool {
+        let revision = dispatchRevision
+        func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
+        guard uninterrupted() else { return false }
+        guard let capture = recent(["type": "capture"]) else { discard(token); return false }
+        guard capture.status == "capture" else { boundaryPending = false; return true }
         guard let id = capture.id, let stage = capture.stage, let word = capture.text,
               let delimiter = capture.boundary, let range = capture.range?.native,
-              (stage == "boundary") == boundary else { return }
+              (stage == "boundary") == boundary else { return true }
         boundaryPending = false
         let extra = boundary ? delimiter.utf16.count : 0
-        guard extra <= 2, range.length <= 1024, range.location < NSNotFound - range.length - extra,
-              hasAccess(input, token) == true, current(token) else { discard(token); return }
+        guard extra <= 2, range.length <= 1024, range.location < NSNotFound - range.length - extra else {
+            discard(token); return false
+        }
+        let access = hasAccess(input, token)
+        guard uninterrupted() else { return false }
+        guard access == true else { discard(token); return false }
         let requested = NSRange(location: range.location, length: range.length + extra)
         let selected = input.selectedRange()
-        guard current(token) else { return }
+        guard uninterrupted() else { return false }
         let marked = input.markedRange()
-        guard current(token) else { return }
+        guard uninterrupted() else { return false }
         var actual = noRange
         let text = input.string(from: requested, actualRange: &actual)
-        guard current(token) else { return }
+        guard uninterrupted() else { return false }
         let observation: [String: Any]?
         if let text = text, actual == requested, text == word + (boundary ? delimiter : ""),
            selected == NSRange(location: NSMaxRange(requested), length: 0),
@@ -439,7 +452,7 @@ class TacitController: IMKInputController {
         } else {
             observation = nil
         }
-        guard current(token) else { return }
+        guard uninterrupted() else { return false }
         let reply = recent(["type": "capture_ack", "id": id, "stage": stage,
                             "observation": observation.map { $0 as Any } ?? NSNull()])
         guard reply?.status == "accepted" else {
@@ -448,11 +461,12 @@ class TacitController: IMKInputController {
             // only this unacknowledged capture. Changed text/access remains an anomaly.
             if boundary, reply?.status == "rejected", text == word + delimiter,
                actual == requested, RecentRange.isAbsentMark(marked),
-               let _ = RecentRange(selected), selected.length == 0 { return }
+               let _ = RecentRange(selected), selected.length == 0 { return true }
             discard(token)
-            return
+            return false
         }
         boundaryPending = stage == "word" && !delimiter.isEmpty
+        return true
     }
 
     private enum HistoricalResult { case none, applied, failed }
@@ -467,6 +481,7 @@ class TacitController: IMKInputController {
             discard(token)
             return wasOpen ? .failed : .none
         }
+        dispatchRevision &+= 1
         guard let proposal = recent(["type": "prepare", "action": action, "snapshot": before.json]) else {
             discard(token); return .failed
         }
@@ -599,7 +614,7 @@ class TacitController: IMKInputController {
                     // An immediate flip already includes its delimiter and starts at boundary.
                     let capture = recent(["type": "capture"])
                     if capture?.status == "capture" {
-                        acknowledgeCapture(input, boundary: capture?.stage == "boundary", token: token)
+                        _ = acknowledgeCapture(input, boundary: capture?.stage == "boundary", token: token)
                     }
                 }
             default: break

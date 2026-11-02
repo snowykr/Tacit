@@ -55,6 +55,7 @@ struct ControllerTests {
             ("replacement_read_reentrancy", testReplacementReadReentrancy),
             ("historical_read_reentrancy", testHistoricalReadReentrancy),
             ("capture_read_reentrancy", testCaptureReadReentrancy),
+            ("capture_same_owner_reentrancy", testCaptureSameOwnerReentrancy),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
             ("empty_mark_bounds", testEmptyMarkBounds)
         ]
@@ -1305,6 +1306,70 @@ struct ControllerTests {
                 } else {
                     continueB(b, controller)
                 }
+            }
+        }
+    }
+
+    private static func testCaptureSameOwnerReentrancy() {
+        for cycle in [false, true] {
+            for read in 1...4 {
+                let client = RecordingClient(textViewText: "A:")
+                let controller = makeController(client)
+                controller.activateServer(client)
+                for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                client.typeText(" ")
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                var fired = false
+                onRead(client, number: read) {
+                    fired = true
+                    precondition(press("g", keyCode: 0, controller: controller, client: client))
+                    if read > 1 {
+                        client.setReadCallback { preconditionFailure("superseded capture must stop reading the same owner") }
+                    }
+                }
+                if cycle { dualShift(controller, client) }
+                else { _ = press("d", keyCode: 0, controller: controller, client: client) }
+                client.setReadCallback(nil)
+                precondition(fired, "must exercise same-owner capture getter \(read)")
+                precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts,
+                             "superseded outer event must not dispatch or settle the newer mark")
+                expectMark(client, at: 5, text: "ㅎ", "nested letter remains owned")
+                for key in "ksrnr" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                expectMark(client, at: 5, text: "한국", "capture must preserve newer same-owner engine provenance")
+                expectRange(client.nativeSelection, NSRange(location: 7, length: 0), "newer composition retains exact collapsed caret")
+                precondition(client.documentText == "A:안녕 한국")
+            }
+        }
+        // A callback with no newer composition must not strand the pending receipt.
+        // Word capture runs inside applying and coalesces commit; boundary capture is idle.
+        for boundary in [false, true] {
+            for read in 1...4 {
+                let client = RecordingClient(textViewText: "A:")
+                let controller = makeController(client)
+                controller.activateServer(client)
+                for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                if boundary {
+                    precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                    client.typeText(" ")
+                }
+                var fired = false
+                onRead(client, number: read) { fired = true; controller.commitComposition(client) }
+                if boundary { _ = press("", keyCode: 124, controller: controller, client: client) }
+                else {
+                    precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                    client.typeText(" ")
+                    _ = press("", keyCode: 124, controller: controller, client: client)
+                }
+                precondition(fired)
+                precondition(client.documentText == "A:안녕 " && client.insertTextCallCount == 1,
+                             "nested commit must not duplicate insertion")
+                // Commit cancels readiness; witness all-up after the callback before cycling.
+                _ = press("", keyCode: 124, controller: controller, client: client)
+                client.setSelection(NSRange(location: 3, length: 0))
+                dualShift(controller, client)
+                expectMark(client, at: 2, text: "dkssud", "nested idle/deferred commit preserves capture eligibility")
+                precondition(client.documentText == "A:dkssud ")
             }
         }
     }
