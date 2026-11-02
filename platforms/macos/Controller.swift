@@ -37,6 +37,13 @@ private struct HeldShiftGesture {
         began = 0
     }
 
+    // Same-owner settlement is not a modifier transition. Retain an already
+    // observed all-up baseline, but interrupt every active or uncertain chord.
+    // No timestamp, ownership boundary, or applying callback can rearm here.
+    mutating func settle() {
+        if phase != .idle { cancel() }
+    }
+
     private mutating func advanceClock(_ time: TimeInterval) -> Bool {
         guard time.isFinite, time >= 0, latest.map({ time > $0 }) ?? true else { return false }
         latest = time
@@ -198,15 +205,17 @@ class TacitController: IMKInputController {
 
     override func commitComposition(_ sender: Any!) {
         guard let ime = ime, let (input, token) = callbackSession(sender) else { return }
-        heldShift.cancel()
         if applying {
+            heldShift.cancel()
             deferredCommit = true
             return
         }
         if historicalOpen {
+            heldShift.cancel()
             _ = historical("confirm", input)
             return
         }
+        heldShift.settle()
         // End the bridge-owned composition before native callbacks. Its ordinary I reply
         // owns the one insertion; reentrant commit is coalesced, never a second insert.
         guard current(token) else { return }

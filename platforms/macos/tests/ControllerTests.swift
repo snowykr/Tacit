@@ -30,6 +30,8 @@ struct ControllerTests {
             ("held_shift_normalized_trace", testHeldShiftNormalizedTrace),
             ("held_shift_normalized_orders", testHeldShiftNormalizedOrders),
             ("held_shift_known_up", testHeldShiftKnownUp),
+            ("held_shift_mouse_settlement", testHeldShiftMouseSettlement),
+            ("held_shift_settlement_interruptions", testHeldShiftSettlementInterruptions),
             ("held_shift_orders", testHeldShiftOrders),
             ("held_shift_current_idle", testHeldShiftCurrentAndIdle),
             ("held_shift_invalid", testHeldShiftInvalid),
@@ -361,8 +363,85 @@ struct ControllerTests {
         }
     }
 
+    private static func testHeldShiftMouseSettlement() {
+        // Real AppKit click evidence: committing the trailing composition arrives
+        // after the final unmodified key and before the native caret relocation.
+        // No navigation key or fabricated all-up may prime the first gesture.
+        for suffix in ["composing", "space", "enter"] {
+            let client = RecordingClient(textViewText: "")
+            client.setConformingRangeReadEchoes(true)
+            let controller = makeController(client)
+            controller.activateServer(client)
+            for key in "dkssud" {
+                precondition(press(String(key), keyCode: 0, controller: controller, client: client))
+            }
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+            client.typeText(" ")
+            for key in "apfhd" {
+                precondition(press(String(key), keyCode: 0, controller: controller, client: client))
+            }
+            if suffix == "space" {
+                precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                client.typeText(" ")
+            } else if suffix == "enter" {
+                precondition(press("\r", keyCode: 36, controller: controller, client: client))
+            }
+            controller.commitComposition(client)
+            controller.commitComposition(client) // A redundant idle settlement adds no evidence.
+            let original = suffix == "space" ? "안녕 메롱 " : "안녕 메롱"
+            precondition(client.documentText == original)
+            client.setSelection(NSRange(location: 1, length: 0))
+            let time = gestureTime; gestureTime += 2
+            let inserts = client.insertTextCallCount
+            _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+            precondition(client.documentText == original)
+            _ = flags(60, sides: 0, time: time + 0.350, controller, client, aggregate: true)
+            expectMark(client, at: 0, text: "dkssud", "first right DOWN after same-owner idle settlement: \(suffix)")
+            precondition(client.documentText == "dkssud" + original.dropFirst(2))
+            precondition(client.insertTextCallCount == inserts)
+            _ = flags(60, sides: 0, time: time + 0.4, controller, client, aggregate: true)
+            _ = flags(56, sides: 0, time: time + 0.5, controller, client)
+            expectMark(client, at: 0, text: "dkssud", "left UP must leave historical mark open")
+            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+            precondition(client.documentText == original)
+        }
+    }
+
+    private static func testHeldShiftSettlementInterruptions() {
+        for phase in ["left", "early-right", "fired-right", "right-up"] {
+            let (client, controller, start) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 3
+            _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+            if phase != "left" {
+                _ = flags(60, sides: 0, time: time + (phase == "early-right" ? 0.05 : 0.35), controller, client, aggregate: true)
+            }
+            if phase == "right-up" {
+                _ = flags(60, sides: 0, time: time + 0.4, controller, client, aggregate: true)
+            }
+            controller.commitComposition(client)
+            controller.commitComposition(client)
+            client.setSelection(NSRange(location: start + 1, length: 0))
+            let original = client.documentText
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            client.resetReadCounts()
+            _ = flags(60, sides: 0, time: time + 0.6, controller, client, aggregate: true)
+            _ = flags(60, sides: 0, time: time + 0.7, controller, client, aggregate: true)
+            precondition(client.documentText == original && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "settlement must interrupt active phase \(phase)")
+            precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0)
+        }
+        let client = RecordingClient(textViewText: "")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        controller.commitComposition(client)
+        controller.commitComposition(client)
+        client.resetReadCounts()
+        heldShift(controller, client)
+        precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0, "settlement cannot invent an initial all-up baseline")
+        precondition(client.setMarkedTextCallCount == 0 && client.insertTextCallCount == 0)
+    }
+
     private static func testHeldShiftKnownUp() {
-        for interruption in ["commit", "stale-key", "stale-flags"] {
+        for interruption in ["stale-key", "stale-flags"] {
             let (client, controller, start) = historicalFixture(textView: true)
             let time = gestureTime; gestureTime += 10
             controller.commitComposition(client)
@@ -372,6 +451,7 @@ struct ControllerTests {
             } else if interruption == "stale-flags" {
                 _ = flags(60, sides: 0, time: -1, controller, client)
             }
+            controller.commitComposition(client) // Settlement cannot rearm an uncertain baseline.
             heldShift(controller, client, time: time)
             precondition(client.setMarkedTextCallCount == marks, "no baseline after \(interruption): full hold must not fire")
             // The final up just observed rearms. A later exact normalized hold works.
@@ -1132,9 +1212,8 @@ struct ControllerTests {
 
     private static func testSameFieldCommitAndImmediateFlipCapture() {
         let (client, controller, start) = historicalFixture()
-        // Ordinary commitComposition retains history, but requires fresh all-up evidence.
+        // Same-owner ordinary settlement retains history and its observed idle baseline.
         controller.commitComposition(client)
-        _ = flags(60, sides: 0, time: gestureTime, controller, client); gestureTime += 1
         openHistorical(client, controller, start)
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
 
@@ -1143,7 +1222,6 @@ struct ControllerTests {
         let wordStart = "앞😀 안녕 hello ".utf16.count
         controller.commitComposition(client)
         precondition(client.documentText == "앞😀 안녕 hello 한글" && client.nativeMarkedRange.location == NSNotFound)
-        _ = flags(60, sides: 0, time: gestureTime, controller, client); gestureTime += 1
         client.setSelection(NSRange(location: wordStart + 1, length: 0))
         heldShift(controller, client)
         expectMark(client, at: wordStart, text: "gksrmf", "direct ordinary commit must be captured after its native insert")

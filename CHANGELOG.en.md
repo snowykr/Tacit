@@ -19,6 +19,7 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+- Fixed the first Shift reading-cycle gesture being ignored on an earlier macOS word after mouse movement settles the trailing composition. The already observed all-modifiers-up baseline is retained, preserving delimiters and following text.
 - macOS now preserves recent-word history through navigation with intrinsic Function/NumericPad event flags. Command/Control/Option shortcuts and Fn+letter still invalidate history.
 - macOS keeps keys received during input-session initialization with the host until its policy is ready, avoiding partial native/engine composition state.
 - macOS now preserves newer same-field composition when document reads for word capture, ordinary input context or historical reconversion reenter input handling.
