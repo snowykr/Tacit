@@ -20,6 +20,20 @@ struct ControllerTests {
         precondition(environment["TACIT_TEST_HOME"] != nil && environment["TACIT_TEST_HOME"] == environment["HOME"], "run through platforms/macos/test.sh with an owned isolated HOME")
         _ = NSApplication.shared
         let cases: [(String, () -> Void)] = [
+            ("dual_shift_normalized_trace", testDualShiftNormalizedTrace),
+            ("dual_shift_normalized_orders", testDualShiftNormalizedOrders),
+            ("dual_shift_known_up", testDualShiftKnownUp),
+            ("dual_shift_orders", testDualShiftOrders),
+            ("dual_shift_current_idle", testDualShiftCurrentAndIdle),
+            ("dual_shift_invalid", testDualShiftInvalid),
+            ("dual_shift_interruption", testDualShiftInterruption),
+            ("dual_shift_lifecycle", testDualShiftLifecycle),
+            ("shift_escape_passthrough", testShiftEscapePassthrough),
+            ("shift_typing_shortcuts", testShiftTypingAndShortcuts),
+            ("shift_escape_reentrancy", testShiftEscapeReentrancy),
+            ("dual_shift_event_clock", testDualShiftEventClock),
+            ("dual_shift_applying_clock", testDualShiftApplyingClock),
+            ("shift_escape_read_reentrancy", testShiftEscapeReadReentrancy),
             ("ordinary_prefixed", testPrefixedTypingSpaceAndPostCommitCorrection),
             ("ordinary_owned_echo", testOwnedMarkSkipsHostEchoAndRangeReads),
             ("ordinary_isolation", testIndependentControllerLifecycles),
@@ -51,6 +65,505 @@ struct ControllerTests {
             test()
         }
         print("Controller tests passed.")
+    }
+
+    private static func testDualShiftNormalizedTrace() {
+        let (client, controller, start) = historicalFixture(textView: true)
+        // Exact IMK entry observations, not reconstructed host/device-dependent masks.
+        let trace: [(UInt16, UInt, TimeInterval)] = [
+            (56, 131072, 235111.6469332917),
+            (60, 131072, 235111.68016412502),
+            (56, 131072, 235111.7143984167),
+            (60, 0, 235111.74960425)
+        ]
+        precondition(!flags(60, sides: 0, time: 235110.64443491667, controller, client))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        client.resetReadCounts()
+        for (index, step) in trace.enumerated() {
+            precondition(!flags(step.0, sides: 0, time: step.2, controller, client, aggregate: step.1 != 0))
+            if index < 3 {
+                precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+                precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0)
+            }
+        }
+        expectMark(client, at: start, text: "dkssud", "actual normalized IMK trace must open the owned word")
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+        precondition(client.documentText == "앞😀 dkssud hello ")
+        expectRange(client.nativeSelection, NSRange(location: 10, length: 0), "normalized trace exact UTF16 caret and suffix")
+        for step in trace { precondition(!flags(step.0, sides: 0, time: step.2, controller, client, aggregate: step.1 != 0)) }
+        precondition(client.setMarkedTextCallCount == marks + 1, "old normalized trace cannot replay")
+    }
+
+    private static func testDualShiftNormalizedOrders() {
+        for stripped in [false, true] {
+            for first: UInt16 in [56, 60] {
+                for release: UInt16 in [56, 60] {
+                    let (client, controller, start) = historicalFixture(textView: true)
+                    let time = gestureTime; gestureTime += 2
+                    let second: UInt16 = first == 56 ? 60 : 56
+                    let last: UInt16 = release == 56 ? 60 : 56
+                    let marks = client.setMarkedTextCallCount
+                    // Two independent metadata variants; no helper normalizes event flags.
+                    let masks: [UInt] = stripped ? [0, 0, 0, 0] : [first == 56 ? 2 : 4, 6, release == 56 ? 4 : 2, 0]
+                    _ = flags(first, sides: masks[0], time: time, controller, client, aggregate: true)
+                    _ = flags(second, sides: masks[1], time: time + 0.200, controller, client, aggregate: true)
+                    _ = flags(release, sides: masks[2], time: time + 0.300, controller, client, aggregate: true)
+                    precondition(client.setMarkedTextCallCount == marks)
+                    _ = flags(last, sides: masks[3], time: time + 0.500, controller, client, aggregate: false)
+                    expectMark(client, at: start, text: "dkssud", "both metadata variants and all boundary orders")
+                    precondition(client.setMarkedTextCallCount == marks + 1)
+                }
+            }
+        }
+        // Former rawbit-only 'invalid' cases are equivalent on the public IMK path.
+        for masks: [UInt] in [[0, 6, 4, 0], [6, 6, 4, 0], [2, 0, 4, 0], [2, 6, 0, 0]] {
+            let (client, controller, start) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 2
+            for (index, code) in [UInt16(56), 60, 56, 60].enumerated() {
+                _ = flags(code, sides: masks[index], time: time + Double(index) * 0.05, controller, client, aggregate: index != 3)
+            }
+            expectMark(client, at: start, text: "dkssud", "device bits cannot change canonical event grammar")
+        }
+    }
+
+    private static func testDualShiftKnownUp() {
+        for interruption in ["commit", "stale-key", "stale-flags"] {
+            let (client, controller, start) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 10
+            controller.commitComposition(client)
+            let marks = client.setMarkedTextCallCount
+            if interruption == "stale-key" {
+                _ = press("", keyCode: 124, controller: controller, client: client, timestamp: -1)
+            } else if interruption == "stale-flags" {
+                _ = flags(60, sides: 0, time: -1, controller, client)
+            }
+            dualShift(controller, client, time: time)
+            precondition(client.setMarkedTextCallCount == marks, "no baseline after \(interruption): full chord must not fire")
+            // The final up just observed rearms. A later exact normalized chord works.
+            _ = flags(59, sides: 0, time: time + 0.5, controller, client)
+            for (index, code) in [UInt16(56), 60, 60, 56].enumerated() {
+                _ = flags(code, sides: 0, time: time + 1 + Double(index) * 0.03, controller, client, aggregate: index != 3)
+            }
+            expectMark(client, at: start, text: "dkssud", "actual nonShift all-up baseline permits canonical chord")
+        }
+        // Reactivating while Shift is held cannot invent the missing initial all-up.
+        let client = RecordingClient(textViewText: "")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        let time = gestureTime; gestureTime += 10
+        _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+        controller.activateServer(client)
+        _ = flags(60, sides: 0, time: time + 0.03, controller, client, aggregate: true)
+        _ = flags(56, sides: 0, time: time + 0.06, controller, client, aggregate: true)
+        _ = flags(60, sides: 0, time: time + 0.09, controller, client, aggregate: false)
+        precondition(client.documentText.isEmpty && client.setMarkedTextCallCount == 0 && client.insertTextCallCount == 0)
+        // A stale all-up cannot rewind the watermark or rearm after cancellation.
+        _ = press("d", keyCode: 2, controller: controller, client: client, modifiers: .shift, timestamp: time + 1)
+        let marks = client.setMarkedTextCallCount
+        _ = flags(60, sides: 0, time: time + 0.5, controller, client)
+        dualShift(controller, client, time: time + 2)
+        precondition(client.setMarkedTextCallCount == marks)
+        _ = flags(60, sides: 0, time: time + 3, controller, client)
+        dualShift(controller, client, time: time + 4)
+        precondition(client.setMarkedTextCallCount == marks + 1)
+    }
+
+    private static func testDualShiftOrders() {
+        for rightFirst in [false, true] {
+            for rightReleasedFirst in [false, true] {
+                let (client, controller, start) = historicalFixture(textView: true)
+                let selected = client.nativeSelection
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                let mask = controller.recognizedEvents(client)
+                precondition(mask & Int(NSEvent.EventTypeMask.flagsChanged.rawValue) != 0)
+                precondition(mask & Int(NSEvent.EventTypeMask.keyDown.rawValue) != 0)
+                client.resetReadCounts()
+                let first: UInt16 = rightFirst ? 60 : 56, second: UInt16 = rightFirst ? 56 : 60
+                let release: UInt16 = rightReleasedFirst ? 60 : 56, last: UInt16 = rightReleasedFirst ? 56 : 60
+                let time = gestureTime; gestureTime += 2
+                precondition(!flags(first, sides: rightFirst ? 4 : 2, time: time, controller, client))
+                precondition(!flags(second, sides: 6, time: time + 0.2, controller, client))
+                precondition(!flags(release, sides: rightReleasedFirst ? 2 : 4, time: time + 0.3, controller, client))
+                precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+                expectRange(client.nativeSelection, selected, "no edit before final release")
+                precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0, "pending modifiers must not query document")
+                precondition(!flags(last, sides: 0, time: time + 0.5, controller, client))
+                expectMark(client, at: start, text: "dkssud", "all press/release orders open exactly the word")
+                precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+                expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "open caret before suffix")
+                precondition(client.documentText == "앞😀 dkssud hello ")
+                // Duplicate final release and replay of the entire old event stream must not fire.
+                precondition(!flags(last, sides: 0, time: time + 0.5, controller, client))
+                dualShift(controller, client, time: time)
+                precondition(client.setMarkedTextCallCount == marks + 1)
+                _ = flags(last, sides: 0, time: time + 1.5, controller, client)
+                for index in 0..<4 {
+                    dualShift(controller, client, rightFirst: !rightFirst, rightReleasedFirst: !rightReleasedFirst, time: time + 2 + Double(index))
+                    expectMark(client, at: start, text: index % 2 == 0 ? "안녕" : "dkssud", "one cycle per repeated gesture")
+                    precondition(client.setMarkedTextCallCount == marks + UInt(index) + 2 && client.insertTextCallCount == inserts)
+                }
+            }
+        }
+    }
+
+    private static func testDualShiftCurrentAndIdle() {
+        let client = RecordingClient(textViewText: "앞😀 ")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        expectMark(client, at: 4, text: "안녕", "ordinary preview")
+        let inserts = client.insertTextCallCount
+        dualShift(controller, client)
+        expectMark(client, at: 4, text: "dkssud", "dual Shift cycles current ordinary composition")
+        precondition(client.insertTextCallCount == inserts)
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 dkssud" && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        let empty = RecordingClient(textViewText: "preexisting text")
+        let idle = makeController(empty)
+        idle.activateServer(empty)
+        empty.setSelection(NSRange(location: 4, length: 0))
+        dualShift(idle, empty)
+        precondition(empty.documentText == "preexisting text" && empty.setMarkedTextCallCount == 0 && empty.insertTextCallCount == 0, "no target must not edit")
+        // The new trigger preserves the existing guarded just-committed-word cycle.
+        let (committed, bridge, _) = historicalFixture(textView: true)
+        committed.setSelection(NSRange(location: committed.documentText.utf16.count, length: 0))
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: bridge, client: committed)) }
+        precondition(!press(" ", keyCode: 49, controller: bridge, client: committed)); committed.typeText(" ")
+        let text = committed.documentText, marks = committed.setMarkedTextCallCount, count = committed.insertTextCallCount
+        dualShift(bridge, committed)
+        precondition(committed.documentText.hasSuffix(" dkssud ") && committed.setMarkedTextCallCount == marks && committed.insertTextCallCount == count + 1, "dual Shift retains the guarded adjacent flip and delimiter without starting a mark")
+        dualShift(bridge, committed)
+        precondition(committed.documentText == text && committed.setMarkedTextCallCount == marks, "a repeated gesture cycles the adjacent word back without changing its delimiter")
+        precondition(press("\u{1b}", keyCode: 53, controller: bridge, client: committed), "plain Esc still retains adjacent flip")
+        precondition(committed.documentText.hasSuffix(" dkssud "))
+    }
+
+    private static func testDualShiftInvalid() {
+        typealias Step = (UInt16, UInt, TimeInterval, NSEvent.ModifierFlags, Bool?)
+        let base: [Step] = [(56, 2, 0, [], nil), (60, 6, 0.05, [], nil), (56, 4, 0.1, [], nil), (60, 0, 0.15, [], nil)]
+        var scenarios: [(String, [Step])] = [
+            ("lone left", [(56, 2, 0, [], nil), (56, 0, 0.1, [], nil)]),
+            ("lone right", [(60, 4, 0, [], nil), (60, 0, 0.1, [], nil)]),
+            ("nonoverlapping", [(56, 2, 0, [], nil), (56, 0, 0.03, [], nil), (60, 4, 0.05, [], nil), (60, 0, 0.1, [], nil)]),
+            ("slow second", [(56, 2, 0, [], nil), (60, 6, 0.201, [], nil), (56, 4, 0.3, [], nil), (60, 0, 0.4, [], nil)]),
+            ("long hold", [(56, 2, 0, [], nil), (60, 6, 0.1, [], nil), (56, 4, 0.2, [], nil), (60, 0, 0.501, [], nil)]),
+            ("late first release", [(56, 2, 0, [], nil), (60, 6, 0.1, [], nil), (56, 4, 0.6, [], nil), (60, 0, 0.7, [], nil)]),
+            ("held on activation", Array(base.dropFirst())),
+            ("non-Shift keycode", [(59, 2, 0, [], nil)] + Array(base.dropFirst())),
+            ("duplicate first press", [base[0], (56, 6, 0.05, [], true), base[2], base[3]]),
+            ("newer duplicate press", [base[0], (56, 2, 0.025, [], true)] + Array(base.dropFirst())),
+            ("equal timestamp", [base[0], (60, 6, 0, [], true), base[2], base[3]]),
+            ("first press aggregate false", [(56, 2, 0, [], false)] + Array(base.dropFirst())),
+            ("second press aggregate false", [base[0], (60, 6, 0.05, [], false), base[2], base[3]]),
+            ("first release aggregate false", [base[0], base[1], (56, 4, 0.1, [], false), base[3]]),
+            ("wrong remaining release", [base[0], base[1], base[2], (56, 0, 0.15, [], false)]),
+            ("aggregate held at final release", [base[0], base[1], base[2], (60, 0, 0.15, [], true)]),
+            ("repress before all up", Array(base.prefix(3)) + [(56, 6, 0.11, [], nil), (56, 4, 0.12, [], nil), base[3]])
+        ]
+        for index in 0..<4 {
+            if index < 3 {
+                var duplicate = base; duplicate.insert(base[index], at: index + 1)
+                scenarios.append(("duplicate transition \(index)", duplicate))
+            }
+            for invalid in [-1.0, Double.nan, Double.infinity, -Double.infinity] {
+                var steps = base; steps[index].2 = invalid
+                scenarios.append(("invalid timestamp \(index) \(invalid)", steps))
+            }
+        }
+        var backwards = base; backwards[2].2 = 0.01
+        scenarios.append(("backward timestamp", backwards))
+        for modifier: NSEvent.ModifierFlags in [.control, .option, .command, .function, .capsLock] {
+            var held = base
+            for index in held.indices { held[index].3 = modifier }
+            scenarios.append(("combined \(modifier.rawValue)", held))
+            var interrupted = base
+            interrupted.insert((59, 6, 0.07, modifier, nil), at: 2)
+            interrupted.insert((59, 6, 0.08, [], nil), at: 3)
+            scenarios.append(("modifier interruption \(modifier.rawValue)", interrupted))
+        }
+        for stripped in [false, true] {
+          for (name, steps) in scenarios {
+            let (client, controller, _) = historicalFixture(textView: true)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            client.resetReadCounts()
+            let origin = gestureTime; gestureTime += 2
+            for (key, sides, time, extra, aggregate) in steps {
+                let timestamp = time.isFinite && time >= 0 ? time + origin : time
+                precondition(!flags(key, sides: stripped ? 0 : sides, time: timestamp, controller, client, extra: extra, aggregate: aggregate ?? (sides != 0)), name)
+            }
+            precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "rejected gesture edited: \(name)")
+            precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0, "rejected gesture queried document: \(name)")
+            expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "rejected gesture caret \(name)")
+          }
+        }
+        let (control, bridge, _) = historicalFixture(textView: true)
+        let origin = gestureTime; gestureTime += 2
+        for (key, sides, time, extra, aggregate) in base {
+            precondition(!flags(key, sides: sides, time: time + origin, bridge, control, extra: extra, aggregate: aggregate))
+        }
+        expectMark(control, at: 4, text: "dkssud", "unmodified positive-timestamp base chord must succeed on equivalent fixture")
+        print("Dual Shift rejected \(scenarios.count * 2) native event scenarios across present/stripped device bits; equivalent base control passed.")
+    }
+
+    private static func testDualShiftInterruption() {
+        // A released/repressed second Shift cannot salvage an interrupted chord.
+        let (client, controller, start) = historicalFixture(textView: true)
+        let time = gestureTime; gestureTime += 2
+        let marks = client.setMarkedTextCallCount
+        _ = flags(56, sides: 2, time: time, controller, client)
+        _ = flags(60, sides: 6, time: time + 0.05, controller, client)
+        _ = flags(59, sides: 6, time: time + 0.06, controller, client, extra: .control)
+        _ = flags(59, sides: 6, time: time + 0.07, controller, client)
+        _ = flags(60, sides: 2, time: time + 0.08, controller, client)
+        _ = flags(60, sides: 6, time: time + 0.09, controller, client)
+        _ = flags(56, sides: 4, time: time + 0.1, controller, client)
+        _ = flags(60, sides: 0, time: time + 0.15, controller, client)
+        precondition(client.setMarkedTextCallCount == marks && client.documentText == "앞😀 안녕 hello ")
+        dualShift(controller, client)
+        expectMark(client, at: start, text: "dkssud", "full release permits a fresh gesture without invalidating history")
+    }
+
+    private static func testDualShiftLifecycle() {
+        for transition in ["commit", "activate", "deactivate", "secure", "wrong owner"] {
+            let (client, controller, _) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 2
+            _ = flags(56, sides: 2, time: time, controller, client)
+            _ = flags(60, sides: 6, time: time + 0.05, controller, client)
+            let other = RecordingClient(text: "other")
+            switch transition {
+            case "commit": controller.commitComposition(client)
+            case "activate": controller.activateServer(client)
+            case "deactivate": controller.deactivateServer(client); controller.activateServer(client)
+            case "secure": controller.simulatedSecureInputEnabled = true
+            default: _ = flags(56, sides: 4, time: time + 0.06, controller, other)
+            }
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            client.resetReadCounts()
+            _ = flags(56, sides: 4, time: time + 0.1, controller, client)
+            controller.simulatedSecureInputEnabled = false
+            _ = flags(60, sides: 0, time: time + 0.15, controller, client)
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "\(transition) must cancel pending gesture")
+            precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0)
+            if transition == "secure" {
+                dualShift(controller, client)
+                precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "secure discard cannot resume historical candidate")
+            }
+            if transition == "commit" {
+                dualShift(controller, client)
+                expectMark(client, at: 4, text: "dkssud", "same-field commit preserves history, not pending gesture")
+            }
+        }
+        let (a, ca, _) = historicalFixture(textView: true)
+        let (b, cb, _) = historicalFixture(textView: true)
+        let time = gestureTime; gestureTime += 2
+        _ = flags(56, sides: 2, time: time, ca, a)
+        _ = flags(60, sides: 6, time: time + 0.05, cb, b)
+        _ = flags(56, sides: 4, time: time + 0.1, ca, a)
+        _ = flags(60, sides: 0, time: time + 0.15, ca, a)
+        _ = flags(56, sides: 4, time: time + 0.1, cb, b)
+        _ = flags(60, sides: 0, time: time + 0.15, cb, b)
+        precondition(a.documentText == "앞😀 안녕 hello " && b.documentText == a.documentText, "controllers cannot combine half gestures")
+        dualShift(ca, a); dualShift(cb, b)
+        expectMark(a, at: 4, text: "dkssud", "fresh A gesture")
+        expectMark(b, at: 4, text: "dkssud", "fresh B gesture")
+    }
+
+    private static func testShiftEscapePassthrough() {
+        for state in ["idle", "composing", "historical", "historical failed"] {
+            let (client, controller, _) = historicalFixture(textView: true)
+            var expected = "앞😀 안녕 hello "
+            if state.hasPrefix("historical") {
+                dualShift(controller, client)
+                expected = "앞😀 dkssud hello "
+                if state == "historical failed" { client.setIgnoreRangedInsertText(true) }
+            } else if state == "composing" {
+                client.setSelection(NSRange(location: client.documentText.utf16.count, length: 0))
+                for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                expected += "안녕"
+            }
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: .shift), "ShiftEsc must reach host in \(state)")
+            precondition(client.documentText == expected, "ShiftEsc must confirm, never cycle or cancel \(state)")
+            if state == "historical failed" {
+                expectMark(client, at: 4, text: "dkssud", "failed host confirmation has no compensating edit")
+                client.setIgnoreRangedInsertText(false)
+                let failedMarks = client.setMarkedTextCallCount, failedInserts = client.insertTextCallCount
+                dualShift(controller, client)
+                precondition(client.setMarkedTextCallCount == failedMarks && client.insertTextCallCount == failedInserts, "failed confirmation leaves no reusable candidate")
+            } else {
+                precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+            }
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts + (state == "idle" ? 0 : 1))
+        }
+        // Existing per-app plain-Esc passthrough must not disable dual Shift.
+        let data = ProcessInfo.processInfo.environment["TACIT_HOME"]!
+        let policy = URL(fileURLWithPath: data).appendingPathComponent("apps.json")
+        precondition(!FileManager.default.fileExists(atPath: policy.path), "owned test HOME starts without app rules")
+        try! Data("{\"client\":{\"escapeToApp\":true}}".utf8).write(to: policy)
+        defer { try! FileManager.default.removeItem(at: policy) }
+        let client = RecordingClient(textViewText: "")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client), "app keeps plain Esc policy")
+        precondition(client.documentText == "안녕")
+        client.setSelection(NSRange(location: 1, length: 0))
+        dualShift(controller, client)
+        expectMark(client, at: 0, text: "dkssud", "dual Shift remains available under escapeToApp policy")
+    }
+
+    private static func testDualShiftEventClock() {
+        let client = RecordingClient(textViewText: "")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        let time = gestureTime; gestureTime += 10
+        precondition(press("A", keyCode: 0, controller: controller, client: client, timestamp: time + 1))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        dualShift(controller, client, time: time)
+        precondition(client.documentText == "A" && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "a delayed chord predating keyDown must not cycle current composition")
+        _ = flags(60, sides: 0, time: time + 1.5, controller, client)
+        dualShift(controller, client, time: time + 2)
+        precondition(client.setMarkedTextCallCount == marks + 1, "fresh chronological baseline and gesture still cycle")
+        gestureTime = time + 10
+    }
+
+    private static func testDualShiftApplyingClock() {
+        for fullChord in [false, true] {
+            let client = RecordingClient(textViewText: "")
+            let controller = makeController(client)
+            controller.activateServer(client)
+            for key in "dkssu" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            let time = gestureTime; gestureTime += 10
+            var callbackCount = 0
+            client.setMarkedTextCallback {
+                callbackCount += 1
+                if fullChord { dualShift(controller, client, time: time + 1) }
+                else { precondition(!flags(56, sides: 2, time: time + 1, controller, client)) }
+            }
+            precondition(press("d", keyCode: 0, controller: controller, client: client, timestamp: time))
+            client.setMarkedTextCallback(nil)
+            precondition(callbackCount == 1)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            expectMark(client, at: 0, text: "안녕", "ignored callback modifiers cannot cycle")
+            if fullChord {
+                dualShift(controller, client, time: time + 1)
+            } else {
+                _ = flags(60, sides: 6, time: time + 1.05, controller, client)
+                _ = flags(56, sides: 4, time: time + 1.1, controller, client)
+                _ = flags(60, sides: 0, time: time + 1.15, controller, client)
+            }
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "ignored chord cannot replay or resume after applying")
+            _ = flags(60, sides: 0, time: time + 1.5, controller, client)
+            dualShift(controller, client, time: time + 2)
+            expectMark(client, at: 0, text: "dkssud", "fresh all-up after ignored chord permits cycling")
+            precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+            gestureTime = time + 10
+        }
+    }
+
+    private static func testShiftEscapeReadReentrancy() {
+        for read in 1...10 {
+            let (client, controller, _) = historicalFixture(textView: true)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            var fired = false
+            onRead(client, number: read) {
+                fired = true
+                precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: .shift))
+            }
+            dualShift(controller, client)
+            precondition(fired, "exercise same-session invalidation at historical getter \(read)")
+            precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "shortcut invalidation must prevent stale pre-edit proposal from editing at getter \(read)")
+            dualShift(controller, client)
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "invalidated proposal cannot resume")
+        }
+    }
+
+    private static func testShiftEscapeReentrancy() {
+        for callback in ["ordinary mark", "ordinary insert", "historical mark", "historical insert"] {
+            let historical = callback.hasPrefix("historical")
+            let client: RecordingClient
+            let controller: TestTacitController
+            if historical {
+                (client, controller, _) = historicalFixture(textView: true)
+                if callback == "historical insert" { dualShift(controller, client) }
+            } else {
+                client = RecordingClient(textViewText: "앞😀 ")
+                controller = makeController(client)
+                controller.activateServer(client)
+                for key in "dkssu" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                if callback == "ordinary insert" { precondition(press("d", keyCode: 0, controller: controller, client: client)) }
+            }
+            let inserts = client.insertTextCallCount
+            var count = 0
+            let nested = {
+                count += 1
+                precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: .shift), "nested \(callback) ShiftEsc must reach host")
+            }
+            if callback.hasSuffix("mark") { client.setMarkedTextCallback(nested) }
+            else { client.setInsertTextCallback(nested) }
+            if historical {
+                if callback.hasSuffix("mark") { dualShift(controller, client) }
+                else { precondition(press("\r", keyCode: 36, controller: controller, client: client)) }
+            } else if callback.hasSuffix("mark") {
+                precondition(press("d", keyCode: 0, controller: controller, client: client))
+            } else {
+                controller.commitComposition(client)
+            }
+            client.setMarkedTextCallback(nil); client.setInsertTextCallback(nil)
+            precondition(count == 1 && client.insertTextCallCount == inserts + 1, "\(callback) coalesces one guarded settlement")
+            precondition(RecentRange.isAbsentMark(client.nativeMarkedRange), "\(callback) settles mark")
+            precondition(client.documentText == (historical ? "앞😀 dkssud hello " : "앞😀 안녕"), "\(callback) must confirm, not cycle/cancel or lose text")
+            expectRange(client.nativeSelection, NSRange(location: historical ? 10 : 6, length: 0), "\(callback) final native caret")
+        }
+    }
+
+    private static func testShiftTypingAndShortcuts() {
+        let normal = RecordingClient(textViewText: "")
+        let owner = makeController(normal)
+        owner.activateServer(normal)
+        precondition(press("A", keyCode: 0, controller: owner, client: normal, modifiers: .shift))
+        let ordinaryMarks = normal.setMarkedTextCallCount, ordinaryInserts = normal.insertTextCallCount
+        let loneTime = gestureTime; gestureTime += 2
+        normal.resetReadCounts()
+        precondition(!flags(56, sides: 2, time: loneTime, owner, normal))
+        precondition(!flags(56, sides: 0, time: loneTime + 0.1, owner, normal))
+        precondition(!flags(59, sides: 0, time: loneTime + 0.2, owner, normal, extra: .control))
+        precondition(!flags(59, sides: 0, time: loneTime + 0.3, owner, normal))
+        precondition(normal.setMarkedTextCallCount == ordinaryMarks && normal.insertTextCallCount == ordinaryInserts)
+        precondition(normal.selectionReadCount + normal.markedRangeReadCount + normal.substringReadCount + normal.lengthReadCount == 0, "ordinary modifiers cannot settle or query current composition")
+        expectMark(normal, at: 0, text: "A", "ordinary lone Shift and Ctrl preserve mark")
+        precondition(!press("!", keyCode: 18, controller: owner, client: normal, modifiers: .shift))
+        normal.typeText("!")
+        precondition(normal.documentText == "A!", "shifted symbol commits and reaches host unchanged")
+        for afterBoth in [false, true] {
+            let client = RecordingClient(textViewText: "")
+            let controller = makeController(client)
+            controller.activateServer(client)
+            let time = gestureTime; gestureTime += 2
+            _ = flags(60, sides: 0, time: time - 0.01, controller, client)
+            _ = flags(56, sides: 2, time: time, controller, client)
+            if afterBoth { _ = flags(60, sides: 6, time: time + 0.05, controller, client) }
+            precondition(press("A", keyCode: 0, controller: controller, client: client, modifiers: .shift, timestamp: time + 0.055))
+            if !afterBoth { _ = flags(60, sides: 6, time: time + 0.06, controller, client) }
+            let text = client.documentText, mark = client.nativeMarkedRange
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            _ = flags(56, sides: 4, time: time + 0.1, controller, client)
+            _ = flags(60, sides: 0, time: time + 0.15, controller, client)
+            precondition(client.documentText == text && client.nativeMarkedRange == mark && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "uppercase cancels chord, releases must not cycle")
+            controller.commitComposition(client)
+            precondition(client.documentText == "A", "Shift uppercase preserved")
+        }
+        for modifier: NSEvent.ModifierFlags in [.command, .control, .option, .function] {
+            let (client, controller, _) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 2
+            _ = flags(56, sides: 2, time: time, controller, client)
+            _ = flags(60, sides: 6, time: time + 0.05, controller, client)
+            let text = client.documentText, marks = client.setMarkedTextCallCount
+            precondition(!press("A", keyCode: 0, controller: controller, client: client, modifiers: [modifier, .shift], timestamp: time + 0.075), "host shortcut must pass through")
+            _ = flags(56, sides: 4, time: time + 0.1, controller, client)
+            _ = flags(60, sides: 0, time: time + 0.15, controller, client)
+            precondition(client.documentText == text && client.setMarkedTextCallCount == marks)
+        }
     }
 
     private static func testPrefixedTypingSpaceAndPostCommitCorrection() {
@@ -242,8 +755,8 @@ struct ControllerTests {
         let start = prefix.utf16.count
         client.setSelection(NSRange(location: start + 1, length: 0))
         expectRange(client.selectedRange(), NSRange(location: start + 1, length: 0), "navigation must place a collapsed caret inside the first word")
-        let consumed = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
-        precondition(consumed, "Shift+Esc must reopen the earlier owned word through Controller.handle")
+        dualShift(controller, client)
+        // Native modifier events pass through; the observable result is the exact edit.
 
         expectRange(client.nativeMarkedRange, NSRange(location: start, length: "dkssud".utf16.count), "the actual native mark must cover only dkssud")
         expectMark(client, at: start, text: "dkssud", "historical reopening must produce a real native mark")
@@ -277,7 +790,7 @@ struct ControllerTests {
     }
 
     private static func openHistorical(_ client: RecordingClient, _ controller: TestTacitController, _ start: Int, file: StaticString = #file, line: UInt = #line) {
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]), "historical ShiftEsc must consume; document=\(client.documentText), selected=\(NSStringFromRange(client.selectedRange())), marked=\(NSStringFromRange(client.nativeMarkedRange))", file: file, line: line)
+        dualShift(controller, client)
         expectMark(client, at: start, text: "dkssud", "historical open must really mark the word")
         expectRange(client.selectedRange(), NSRange(location: start + 6, length: 0), "open caret before delimiter")
         precondition(client.documentText == "앞😀 dkssud hello ")
@@ -286,7 +799,7 @@ struct ControllerTests {
     private static func testHistoricalCancelConfirmAndCycle() {
         let (client, controller, start) = historicalFixture()
         openHistorical(client, controller, start)
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectMark(client, at: start, text: "안녕", "cycle returns to distinct Korean rendering")
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
         precondition(client.documentText == "앞😀 안녕 hello " && client.nativeMarkedRange.location == NSNotFound)
@@ -299,7 +812,7 @@ struct ControllerTests {
 
         // Other keys first confirm, then dispatch exactly once into ordinary composition.
         client.setSelection(NSRange(location: start + 1, length: 0))
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         let inserts = client.insertTextCallCount
         precondition(press("d", keyCode: 0, controller: controller, client: client))
         precondition(client.insertTextCallCount == inserts + 1, "other key confirms only once")
@@ -310,7 +823,7 @@ struct ControllerTests {
         let (client, controller, start) = historicalFixture()
         let englishStart = start + "안녕 ".utf16.count
         client.setSelection(NSRange(location: englishStart + 1, length: 0))
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectMark(client, at: englishStart, text: "ㅗ디ㅣㅐ", "hello must retain its Korean alternative even with Japanese enabled")
         precondition(client.documentText == "앞😀 안녕 ㅗ디ㅣㅐ ")
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
@@ -319,8 +832,9 @@ struct ControllerTests {
 
     private static func testSameFieldCommitAndImmediateFlipCapture() {
         let (client, controller, start) = historicalFixture()
-        // Ordinary commitComposition retains already captured words in the same field.
+        // Ordinary commitComposition retains history, but requires fresh all-up evidence.
         controller.commitComposition(client)
+        _ = flags(60, sides: 0, time: gestureTime, controller, client); gestureTime += 1
         openHistorical(client, controller, start)
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
 
@@ -329,8 +843,9 @@ struct ControllerTests {
         let wordStart = "앞😀 안녕 hello ".utf16.count
         controller.commitComposition(client)
         precondition(client.documentText == "앞😀 안녕 hello 한글" && client.nativeMarkedRange.location == NSNotFound)
+        _ = flags(60, sides: 0, time: gestureTime, controller, client); gestureTime += 1
         client.setSelection(NSRange(location: wordStart + 1, length: 0))
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectMark(client, at: wordStart, text: "gksrmf", "direct ordinary commit must be captured after its native insert")
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
 
@@ -342,7 +857,7 @@ struct ControllerTests {
         precondition(client.documentText.hasSuffix(" dkssud ") && client.nativeMarkedRange.location == NSNotFound)
         let flippedStart = client.documentText.utf16.count - 7
         client.setSelection(NSRange(location: flippedStart + 1, length: 0))
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectMark(client, at: flippedStart, text: "안녕", "an immediate flip must update its existing historical occurrence")
     }
 
@@ -360,7 +875,7 @@ struct ControllerTests {
             default: client.setIgnoreRangedMarkedText(true)
             }
             let text = client.documentText
-            _ = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
+            dualShift(controller, client)
             precondition(client.documentText == text, "\(failure) must not replace the document")
             precondition(client.nativeMarkedRange.location == NSNotFound, "\(failure) must not claim a native mark")
             client.setIgnoreRangedMarkedText(false)
@@ -368,7 +883,7 @@ struct ControllerTests {
             client.setPartialDocumentReads(false)
             client.setDocumentAccessSupported(true)
             let marks = client.setMarkedTextCallCount
-            _ = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
+            dualShift(controller, client)
             precondition(client.setMarkedTextCallCount == marks, "failed ownership must not revive from a matching echo")
         }
         let (client, controller, start) = historicalFixture()
@@ -378,7 +893,7 @@ struct ControllerTests {
         precondition(press("\r", keyCode: 36, controller: controller, client: client))
         precondition(client.insertTextCallCount == inserts + 1 && client.documentText == "앞😀 dkssud hello ")
         let marks = client.setMarkedTextCallCount
-        _ = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
+        dualShift(controller, client)
         precondition(client.setMarkedTextCallCount == marks, "rejected insert leaves no reusable transaction")
 
         let (stale, staleController, staleStart) = historicalFixture()
@@ -415,7 +930,7 @@ struct ControllerTests {
             openHistorical(client, controller, start)
             let inserts = client.insertTextCallCount
             client.setMarkedTextCallback { controller.commitComposition(client) }
-            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+            dualShift(controller, client)
             client.setMarkedTextCallback(nil)
             precondition(client.documentText == "앞😀 안녕 hello " && client.nativeMarkedRange.location == NSNotFound)
             precondition(client.insertTextCallCount == inserts + 1, "cycle reentry coalesces a single successful confirmation")
@@ -433,7 +948,7 @@ struct ControllerTests {
     }
 
     private static func openHistoricalReentrant(_ client: RecordingClient, _ controller: TestTacitController, _ start: Int) {
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         precondition(client.documentText == "앞😀 dkssud hello ")
         expectRange(client.selectedRange(), NSRange(location: start + 6, length: 0), "reentrant commit retains exact caret")
     }
@@ -454,7 +969,7 @@ struct ControllerTests {
         let (client, controller, start) = historicalFixture(textView: true)
         precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: client.documentText.utf16.count), "real NSTextView must have no active composition before opening")
         openHistorical(client, controller, start)
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectMark(client, at: start, text: "안녕", "real NSTextView cycle must replace only the owned word")
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
         precondition(client.documentText == "앞😀 안녕 hello ", "NSTextView cancel must preserve original word and suffix")
@@ -530,7 +1045,7 @@ struct ControllerTests {
         expectOwnedHostMark(client, text: "dkssud", "open with actual {4,6}, proxy {5,6}, caret 10")
         // On f5b9aee the host is already correct above, but proxy equality discards
         // ownership. This cycle must fail behaviorally there, not in fixture setup.
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectOwnedHostMark(client, text: "안녕", "cycle with actual {4,2}, proxy {5,2}, caret 6")
         let beforeCancel = client.insertTextCallCount
         precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
@@ -548,9 +1063,9 @@ struct ControllerTests {
         // Reopen the now-Latin occurrence, cycle all the way back to its starting
         // rendering and confirm: a full loop must preserve the exact actual host.
         client.setSelection(NSRange(location: 5, length: 0))
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectOwnedHostMark(client, text: "안녕", "full loop open")
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         expectOwnedHostMark(client, text: "dkssud", "full loop return")
         let beforeLoopConfirm = client.insertTextCallCount
         precondition(press("\r", keyCode: 36, controller: controller, client: client))
@@ -566,7 +1081,7 @@ struct ControllerTests {
         let inserts = client.insertTextCallCount
         // A failed transaction cannot be resurrected by gestures or lifecycle
         // settlement. Do not dispatch an ordinary letter into an unowned mark.
-        _ = press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift])
+        dualShift(controller, client)
         _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
         controller.commitComposition(client)
         precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "\(message): no fallback or compensating edit")
@@ -587,7 +1102,7 @@ struct ControllerTests {
         let (client, controller, _) = ownedMarkFixture()
         client.setMisplaceRangedMarkedText(true)
         let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts, "misplaced open must stop after one attempted mark")
         // The real target is {5,2}, not merely false metadata: it replaces 녕 +
         // the delimiter, changes the actual text/caret and grows length 13 to 17.
@@ -603,7 +1118,7 @@ struct ControllerTests {
         let (client, controller, _) = ownedMarkFixture()
         client.setWrongMarkedTextSelection(true)
         let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         precondition(client.documentText == "앞😀 dkssud hello " && client.length() == 17)
         expectRange(client.nativeMarkedRange, NSRange(location: 4, length: 6), "bad selection follows a real correctly placed mark")
         expectRange(client.nativeSelection, NSRange(location: 4, length: 6), "bad selection is a real host selection change, not a proxy mark offset")
@@ -623,7 +1138,7 @@ struct ControllerTests {
             // application. Same length preserves offsets but not exact context.
             client.insertText("뒤", replacementRange: NSRange(location: 0, length: 1))
         }
-        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+        dualShift(controller, client)
         client.setMarkedTextCallback(nil)
         precondition(callbackCount == 1 && client.documentText == "뒤😀 dkssud hello ")
         precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts + 1, "only the attempted mark and injected outside-context edit may run")
@@ -635,7 +1150,7 @@ struct ControllerTests {
             let (client, controller, _) = ownedMarkFixture()
             client.setIgnoreRangedMarkedText(true)
             let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
-            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client, modifiers: [.shift]))
+            dualShift(controller, client)
             precondition(client.documentText == "앞😀 안녕 hello ")
             expectRange(client.nativeSelection, NSRange(location: 5, length: 0), "ignored real mark preserves original interior caret")
             precondition(RecentRange.isAbsentMark(client.nativeMarkedRange, documentLength: 13))
@@ -780,7 +1295,7 @@ struct ControllerTests {
                         precondition(press("g", keyCode: 0, controller: controller, client: b))
                     }
                 }
-                _ = press("\u{1b}", keyCode: 53, controller: controller, client: a, modifiers: [.shift])
+                dualShift(controller, a)
                 precondition(fired, "must exercise historical getter \(read)")
                 a.setReadCallback(nil)
                 precondition(a.setMarkedTextCallCount == marks && a.insertTextCallCount == inserts, "historical interruption must stop subsequent native edits")
@@ -907,12 +1422,14 @@ struct ControllerTests {
         return controller
     }
 
-    private static func press(_ characters: String, keyCode: UInt16, controller: TestTacitController, client: RecordingClient, modifiers: NSEvent.ModifierFlags = []) -> Bool {
+    private static func press(_ characters: String, keyCode: UInt16, controller: TestTacitController, client: RecordingClient, modifiers: NSEvent.ModifierFlags = [], timestamp suppliedTimestamp: TimeInterval? = nil) -> Bool {
+        let timestamp = suppliedTimestamp ?? gestureTime
+        if suppliedTimestamp == nil { gestureTime += 0.001 }
         guard let event = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
             modifierFlags: modifiers,
-            timestamp: 0,
+            timestamp: timestamp,
             windowNumber: 0,
             context: nil,
             characters: characters,
@@ -922,6 +1439,42 @@ struct ControllerTests {
         ) else {
             preconditionFailure("Failed to construct synthetic key event for \(String(reflecting: characters))")
         }
+        return controller.handle(event, client: client)
+    }
+
+    private static var gestureTime: TimeInterval = 10
+
+    private static func dualShift(_ controller: TestTacitController, _ client: RecordingClient,
+                                  rightFirst: Bool = false, rightReleasedFirst: Bool = false,
+                                  time suppliedTime: TimeInterval? = nil) {
+        let time = suppliedTime ?? gestureTime
+        gestureTime = time + 1
+        let first: UInt16 = rightFirst ? 60 : 56
+        let second: UInt16 = rightFirst ? 56 : 60
+        let release: UInt16 = rightReleasedFirst ? 60 : 56
+        let last: UInt16 = rightReleasedFirst ? 56 : 60
+        precondition(!flags(first, sides: rightFirst ? 4 : 2, time: time, controller, client))
+        precondition(!flags(second, sides: 6, time: time + 0.05, controller, client))
+        precondition(!flags(release, sides: rightReleasedFirst ? 2 : 4, time: time + 0.10, controller, client))
+        precondition(!flags(last, sides: 0, time: time + 0.15, controller, client))
+    }
+
+    private static func flags(_ keyCode: UInt16, sides: UInt, time: TimeInterval,
+                              _ controller: TestTacitController, _ client: RecordingClient,
+                              extra: NSEvent.ModifierFlags = [], aggregate: Bool? = nil) -> Bool {
+        var modifiers = NSEvent.ModifierFlags(rawValue: sides)
+        if aggregate ?? (sides != 0) { modifiers.insert(.shift) }
+        modifiers.formUnion(extra)
+        guard let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+                                          modifierFlags: modifiers, timestamp: time,
+                                          windowNumber: 0, context: nil, characters: "",
+                                          charactersIgnoringModifiers: "", isARepeat: false,
+                                          keyCode: keyCode) else {
+            preconditionFailure("Cannot construct native flagsChanged event")
+        }
+        precondition(event.type == .flagsChanged && event.keyCode == keyCode)
+        precondition(event.timestamp == time || (event.timestamp.isNaN && time.isNaN))
+        precondition(event.modifierFlags == modifiers, "fixture must preserve the exact supplied native flags")
         return controller.handle(event, client: client)
     }
 

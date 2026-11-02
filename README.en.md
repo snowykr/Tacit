@@ -79,8 +79,8 @@ Just type. The dotted underline shows the current guess — the same result Spac
 | Space, punctuation | Commits the word and passes the key to the app. In a Japanese word, Space opens kanji conversion ([Japanese](#japanese)) |
 | Enter | Commits the underlined word only (the next Enter goes to the app). Japanese words always commit only |
 | **Esc** | Cycles the reading: English → English + particle → Korean → Japanese (if enabled) |
-| Shift+Esc | Cycles the reading in any app, even where Esc is passed through |
-| Esc right after a commit | Re-reads the word you just committed as the next reading. Do the same correction twice and it's learned |
+| Press and release both Shift keys alone (macOS) / Shift+Esc (Windows/Linux) | Cycles the reading even where Esc is passed through |
+| Esc right after a commit / both Shifts on macOS | Re-reads the word you just committed as the next reading. Do the same correction twice and it's learned |
 | Backspace | English: one letter. Korean: jamo → syllable, like a 2-set keyboard. Japanese: one kana |
 | Tab | (Autocomplete profile) Completes the word from your frequent words, then the built-in dictionary. A small pill under the word previews it (`안녕하세요  Tab`). Nothing to complete → Tab goes to the app |
 | ⌃K / F7, ⌃J / F6 | (Japanese) Show the reading as katakana / hiragana; Space swaps, Enter commits |
@@ -92,7 +92,9 @@ Just type. The dotted underline shows the current guess — the same result Spac
 
 ### macOS: re-read a recent committed word
 
-Even after more typing or caret navigation in the same field, you can re-read a **recent, unchanged whole word typed and committed through Tacit in English, Korean or mixed English/Korean**. Place a collapsed caret strictly **inside** the word, not at either edge or on a delimiter. **Esc** opens the next reading where the existing per-app Esc policy permits; otherwise use **Shift+Esc**. While open, **Shift+Esc** cycles, plain **Esc** cancels to the pre-open spelling, and **Enter** confirms. Both cancel and confirm leave the caret at the word end, before the preserved delimiter and following text.
+Even after more typing or caret navigation in the same field, you can re-read a **recent, unchanged whole word typed and committed through Tacit in English, Korean or mixed English/Korean**. Place a collapsed caret strictly **inside** the word, not at either edge or on a delimiter. **Esc** opens the next reading where the existing per-app Esc policy permits; otherwise **press and release both Shift keys alone**. While open, the **both-Shift gesture** cycles, plain **Esc** cancels to the pre-open spelling, and **Enter** confirms. Both cancel and confirm leave the caret at the word end, before the preserved delimiter and following text.
+
+**Both-Shift gesture.** Tacit must first observe all modifiers released after activation or an interrupted gesture; ordinary unmodified typing naturally supplies this baseline. Press either Shift, press the other distinct Shift within **200ms** of the first press, then release them in either order within **500ms total** from the first press. It fires once on the final distinct release. Any other key or modifier cancels it until all modifiers are observed released again. On macOS, **Shift+Esc settles the current composition and passes through to the host app; it neither cycles nor cancels reconversion**. Plain Esc's per-app policy and historical reconversion's Esc cancel / Enter confirm behavior are unchanged. No settings, Accessibility permission or global keyboard hooks are needed. Remappers or accessibility features that hide left/right Shift events prevent recognition.
 
 Tacit retains case-preserving original engine inputs for **at most 20 recent words, transiently in memory**; no reconversion keystroke history is written to disk. Field changes, deactivation, reset and secure input clear this state. Pasted, preexisting or modified arbitrary words are ineligible. A delimiter passed through to the app must first be observed on a following event at its end; moving inside the newest word before that acknowledgement can leave that occurrence ineligible. Historical Japanese reconversion, other platforms and arbitrary clause resizing are not supported. Existing immediate postcommit Esc and Japanese input behavior are unchanged.
 
@@ -226,7 +228,7 @@ A pack is installed only if its size and SHA-256 match the release's `packs.json
 | Not in the Win+Space list | Re-run the installer. It should appear under **English (United States)**. Restart apps that were already open |
 | Doesn't work in one app only | Dashboard → **App rules** → find the app → apply the "off" or "system IME" preset |
 | Short terminal commands (`ls`, `git`) turn into Hangul | App rules → apply *terminal · strict* to your terminal (raises the threshold) |
-| Esc is eaten / the app never sees Esc | Set `escapeToApp` for that app: Esc goes to the app, and **Shift+Esc** cycles the reading |
+| Esc is eaten / the app never sees Esc | Set `escapeToApp` for that app: Esc goes to the app; **press and release both Shift keys alone** on macOS or use **Shift+Esc** on Windows/Linux to cycle the reading |
 | Need Enter twice to get a newline | Turn off *Enter confirms only* in Input settings |
 | Han/Eng key does nothing | **Keys** tab → "set Han/Eng key" and press the actual key (often Right Alt on laptops) |
 | Text is chopped up in KakaoTalk | The input method must be registered under English (US), not Korean — see [App compatibility](#app-compatibility) |
@@ -289,7 +291,7 @@ The dashboard covers everything below, but the JSON is yours to edit. Location: 
 | --- | --- |
 | `enabled: false` | Pass keys straight through (plain English) |
 | `conversionThreshold` | Default 0.5. 0.97 (strict) stops short terminal commands turning into Hangul |
-| `escapeToApp: true` | Esc goes to the app; Shift+Esc cycles the reading (editors) |
+| `escapeToApp: true` | Esc goes to the app; both Shift keys pressed and released alone on macOS, or Shift+Esc on Windows/Linux, cycle the reading (editors) |
 | `useSystemIme: true` | Hand this app to the system Korean IME (switch with Han/Eng; see [App compatibility](#app-compatibility)) |
 | `fullWidth: false` | (Japanese) keep half-width digits/space in this app (terminals) |
 | `returnConfirmsOnly` | Per-app Enter behavior. `false`: one Enter both commits and sends (chat apps) |

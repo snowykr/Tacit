@@ -11,7 +11,11 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Added
 
-- On macOS, re-read a recent unchanged whole English/Korean word typed through Tacit from an interior caret, even after more typing or navigation. Open with Esc where existing policy permits or Shift+Esc, cycle with Shift+Esc, cancel with Esc and confirm with Enter, preserving delimiters and following text. Support requires a public-IMK-contract client with exact document/range access; original inputs are retained transiently for at most 20 recent words, and unsupported clients keep ordinary typing.
+- On macOS, re-read a recent unchanged whole English/Korean word typed through Tacit from an interior caret, even after more typing or navigation. Open with Esc where existing policy permits or by pressing and releasing both Shift keys alone, cycle with the both-Shift gesture, cancel with Esc and confirm with Enter, preserving delimiters and following text. Support requires a public-IMK-contract client with exact document/range access; original inputs are retained transiently for at most 20 recent words, and unsupported clients keep ordinary typing.
+
+### Changed
+
+- macOS now cycles readings by pressing and releasing both Shift keys alone instead of Shift+Esc. Press the second Shift within 200ms of the first and release both within 500ms total; it fires on the final release, and any other key or modifier cancels the gesture. Shift+Esc settles composition and passes through to the app without cycling or cancelling reconversion. Plain Esc policy, historical reconversion's Esc cancel / Enter confirm behavior, and Windows/Linux Shift+Esc are unchanged. No settings, Accessibility permission or global keyboard hooks are needed; remappers or accessibility features that hide sided Shift events prevent recognition.
 
 ### Fixed
 

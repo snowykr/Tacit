@@ -80,8 +80,8 @@ Enable `"escapeToApp": true` for your editor processes:
   }
 }
 ```
-- Raw `Esc` keypresses are forwarded directly to the editor.
-- Language cycling remains accessible via **`Shift + Esc`**.
+- Plain `Esc` keypresses are forwarded to the editor under this policy, except that `Esc` still cancels an already-open macOS historical reconversion.
+- Language cycling remains accessible via **`Shift + Esc` on Windows/Linux**, or **standalone left Shift + right Shift on macOS** (see the gesture FAQ below). On macOS, `Shift + Esc` invokes guarded confirmation of ordinary or historical composition, invalidates history and always passes to the app instead of cycling or cancelling, even if confirmation fails; no compensating edit is attempted.
 
 ### 3.2 Full Pass-Through for Games
 To eliminate any input interference in games, disable Tacit per executable:
@@ -132,13 +132,18 @@ cargo run -p tacit-tip --example richedit_lab -- --ms
 ### Q: Pressing Esc right after typing a word doesn't flip it.
 **A:** Post-commit undo/flip requires that the host application permits the input method to inspect preceding text. Terminals or sandboxed input boxes that deny caret-reading permissions pass `Esc` straight to the app. This adjacent-word behavior is distinct from macOS recent-word reconversion below.
 
+### Q: How do I cycle languages on macOS without intercepting Esc?
+**A:** Use **both Shift keys by themselves**. After activation or interruption, Tacit must first observe all modifiers released; ordinary unmodified typing naturally supplies this baseline. Press either Shift, press the other distinct Shift within **200 ms** of the first press, then release them in either order within **500 ms total** from the first press. The gesture fires once on the final distinct release, not when both are pressed. Any other key or modifier cancels it until all modifiers are observed released again. Ordinary modifier events still reach the app and do not confirm or cancel composition or historical reconversion.
+
+Keyboard remappers, Sticky Keys and other accessibility features may hide or alter the left/right modifier events Tacit needs. If these events are unavailable, the gesture cannot be recognized; holding one Shift or pressing it twice is not a substitute. No new Accessibility permission, global hook, user setting or dependency is required. Windows and Linux continue to use `Shift + Esc`. On macOS, that shortcut instead invokes guarded confirmation of ordinary or historical composition, invalidates history and always passes to the app without cycling or cancelling. Even if historical confirmation fails validation, the shortcut still passes through; no compensating edit is attempted. Plain `Esc` policy is unchanged.
+
 ### Q: On macOS, how do I reconvert an earlier word under the caret?
-**A:** Move the caret **strictly inside** a recent, unchanged whole word typed through Tacit in the same input session, with no text selected or other composition open. Press `Esc` where app policy permits, or `Shift + Esc`. The word changes to the next distinct English/Korean-family reading and only that word is marked. While it is marked:
-- `Shift + Esc` cycles supported readings.
+**A:** Move the caret **strictly inside** a recent, unchanged whole word typed through Tacit in the same input session, with no text selected or other composition open. Press `Esc` where app policy permits, or use the standalone left Shift + right Shift gesture described above. The word changes to the next distinct English/Korean-family reading and only that word is marked. While it is marked:
+- The same dual-Shift gesture cycles supported readings.
 - `Enter` confirms without inserting a newline.
 - Plain `Esc` cancels and restores the exact word shown before opening.
 
-Both confirmation and cancellation put the caret at the resulting word end, **before the existing space, punctuation or later text**. Other keys first confirm safely, then run once. If that confirmation cannot be validated, the event is consumed and uncertain history is discarded rather than applying another edit.
+Both confirmation and cancellation put the caret at the resulting word end, **before the existing space, punctuation or later text**. Other non-modifier keys first confirm safely, then run once. Ordinary modifier events pass through without settling the transaction. If confirmation cannot be validated, the event is consumed and uncertain history is discarded rather than applying another edit. `Shift + Esc` is exempt: it invokes guarded confirmation, invalidates history and always passes to the app, even on failure, without a compensating edit.
 
 ### Q: Why won't an earlier macOS word reopen, or why did its history disappear?
 **A:** Only a bounded set of recent Tacit-owned English, Korean and supported English+Korean whole-word occurrences is retained. Pasted/preexisting words, changed words, completions, split fragments and Japanese historical reconversion are excluded. A caret at a word edge or on a delimiter, a selection, or no distinct alternative also prevents reopening. Other platforms' historical behavior and ordinary Japanese input are unchanged.

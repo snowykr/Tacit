@@ -113,6 +113,10 @@ Configuration files are formatted in standard JSON and can be edited in any text
 
 Key names: `Esc`, `Hangul`, `Hanja`, `CapsLock`, `Pause`, `ScrollLock`, `Space`, `F1`–`F24`, letters (`A`–`Z`) and digits (`0`–`9`); modifiers are `Ctrl`, `Alt`, `Shift` (right side only: `RCtrl`, `RAlt`, `RShift`). Not allowed: combinations with the Windows key, letters/digits/`Space` without Ctrl or Alt, common shortcuts such as `Ctrl+C` and `Ctrl+V`, and `Alt+F4`.
 
+**macOS native cycle gesture:** Independently of these configurable key lists, use standalone **left Shift + right Shift** instead of `Shift + Esc`. After activation or interruption, Tacit must observe all modifiers released before starting; ordinary unmodified typing naturally supplies this baseline. Press either Shift, press the other distinct Shift within **200 ms** of the first press, then release them in either order within **500 ms total** from the first press. It fires once on the final distinct release; any other key or modifier cancels it until all modifiers are observed released again. Ordinary modifier events pass through without settling composition or historical reconversion. No new setting, Accessibility permission, global hook or dependency is added. Remapping, Sticky Keys or other accessibility features that hide or alter sided modifier events can prevent recognition. Windows/Linux retain `Shift + Esc`.
+
+On macOS, `Shift + Esc` invokes the existing guarded confirmation for ordinary or historical composition, then invalidates history and always passes to the app rather than cycling or cancelling. Even if historical confirmation fails, the shortcut still passes through; no compensating edit is attempted. Plain `Esc` policy is unchanged; in an open historical reconversion, plain `Esc` still cancels and `Enter` still confirms.
+
 ---
 
 ### 4.2 `apps.json` (Per-Application Rules)
@@ -145,7 +149,7 @@ Define custom behavior keyed by the application's executable filename (lowercase
 | --- | --- | --- |
 | `enabled` | `bool` | When `false`, completely bypasses Tacit in that executable (passes raw keystrokes). Essential for games. |
 | `conversionThreshold` | `float` | Confidence score required to classify a word as Korean/Japanese (`0.0` to `1.0`). Default is `0.5`. Set to `0.97` in terminals to prevent short commands (`ls`, `git`) from being translated into Hangul. |
-| `escapeToApp` | `bool` | Passes standard `Esc` keystrokes directly to the application (e.g., Vim Normal Mode). Language rotation can still be triggered via `Shift + Esc`. |
+| `escapeToApp` | `bool` | Passes plain `Esc` to the application (e.g., Vim Normal Mode), except that `Esc` still cancels an open macOS historical reconversion. Language rotation remains available via `Shift + Esc` on Windows/Linux or the standalone left Shift + right Shift gesture on macOS. |
 | `useSystemIme` | `bool` | Automatically falls back to the native Microsoft Korean IME when this window gains focus, returning to Tacit when focus leaves. |
 | `fullWidth` | `bool` | Set to `false` to enforce half-width digits/spaces in specific apps (such as terminals), overriding global settings. |
 | `returnConfirmsOnly` | `bool` | Per-app Enter behavior. `false`: one Enter both commits and sends (chat apps). Slack, Discord, KakaoTalk and friends are already covered by this built-in default. |
