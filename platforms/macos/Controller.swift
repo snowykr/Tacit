@@ -297,7 +297,8 @@ class TacitController: IMKInputController {
         // Navigation alone retains anchors. Observed editing/shortcuts conservatively drop
         // history rather than trying to rebase external mutations or infer their identity.
         let navigation = [UInt16(123), 124, 125, 126, 115, 119, 116, 121].contains(event.keyCode)
-        if kind == .delete || (kind == .other && !navigation) || !mods.isEmpty {
+        let shortcuts = navigation ? mods.subtracting(.function) : mods
+        if kind == .delete || (kind == .other && !navigation) || !shortcuts.isEmpty {
             invalidateHistory()
         }
         guard current(token) else { return false }

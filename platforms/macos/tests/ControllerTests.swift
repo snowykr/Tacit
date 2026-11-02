@@ -59,6 +59,7 @@ struct ControllerTests {
             ("historical_same_owner_reentrancy", testHistoricalSameOwnerReentrancy),
             ("ordinary_same_owner_reentrancy", testOrdinarySameOwnerReentrancy),
             ("activation_same_owner_reentrancy", testActivationSameOwnerReentrancy),
+            ("navigation_function_metadata", testNavigationFunctionMetadata),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
             ("empty_mark_bounds", testEmptyMarkBounds)
         ]
@@ -1311,6 +1312,39 @@ struct ControllerTests {
                 }
             }
         }
+    }
+
+    private static func testNavigationFunctionMetadata() {
+        for code: UInt16 in [123, 124, 125, 126, 115, 119, 116, 121] {
+            for cycle in [false, true] {
+                let (client, controller, start) = historicalFixture(textView: true)
+                precondition(!press("", keyCode: code, controller: controller, client: client, modifiers: [.function, .numericPad]))
+                // The host, not the controller, moves the caret after the passed key.
+                client.setSelection(NSRange(location: start + 1, length: 0))
+                _ = flags(63, sides: 0, time: gestureTime, controller, client); gestureTime += 1
+                if cycle { dualShift(controller, client) }
+                else { precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client)) }
+                expectMark(client, at: start, text: "dkssud", "Function/NumericPad navigation retains owned history")
+                expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "metadata navigation exact caret")
+                precondition(client.documentText == "앞😀 dkssud hello ")
+            }
+        }
+        for shortcut: NSEvent.ModifierFlags in [.command, .control, .option] {
+            let (client, controller, start) = historicalFixture(textView: true)
+            _ = press("", keyCode: 123, controller: controller, client: client, modifiers: [shortcut, .function, .numericPad])
+            client.setSelection(NSRange(location: start + 1, length: 0))
+            let marks = client.setMarkedTextCallCount
+            _ = flags(63, sides: 0, time: gestureTime, controller, client); gestureTime += 1
+            dualShift(controller, client)
+            precondition(client.setMarkedTextCallCount == marks && client.documentText == "앞😀 안녕 hello ", "modified shortcuts still invalidate history")
+        }
+        let (client, controller, start) = historicalFixture(textView: true)
+        precondition(!press("g", keyCode: 5, controller: controller, client: client, modifiers: .function))
+        client.setSelection(NSRange(location: start + 1, length: 0))
+        let marks = client.setMarkedTextCallCount
+        _ = flags(63, sides: 0, time: gestureTime, controller, client); gestureTime += 1
+        dualShift(controller, client)
+        precondition(client.setMarkedTextCallCount == marks && client.documentText == "앞😀 안녕 hello ", "Fn+letter is not navigation")
     }
 
     private static func testActivationSameOwnerReentrancy() {

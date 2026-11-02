@@ -19,6 +19,7 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+- macOS now preserves recent-word history through navigation with intrinsic Function/NumericPad event flags. Command/Control/Option shortcuts and Fn+letter still invalidate history.
 - macOS keeps keys received during input-session initialization with the host until its policy is ready, avoiding partial native/engine composition state.
 - macOS now preserves newer same-field composition when document reads for word capture, ordinary input context or historical reconversion reenter input handling.
 - Fixed macOS recent-word reconversion losing cancellation/cycling when the IMK proxy reports an offset range despite a correctly placed host mark. Tacit uses its owned range and exact document validation, retaining the [support requirements and limits](docs/en/troubleshooting.md#q-why-wont-an-earlier-macos-word-reopen-or-why-did-its-history-disappear).
