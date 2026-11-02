@@ -173,15 +173,23 @@ class TacitController: IMKInputController {
         discard()
         owner = nil
         guard let ime = ime, let input = sender as? IMKTextInput else { return }
-        owner = ObjectIdentifier(input as AnyObject)
-        guard let token = session(input), current(token) else { return }
+        let activationGeneration = generation
+        func currentActivation() -> Bool {
+            guard generation == activationGeneration, owner == nil else { return false }
+            guard !secureInputEnabled() else { discard(); return false }
+            return true
+        }
+        guard currentActivation() else { return }
+        // Keep reentrant keys unowned until metadata and core policy are coherent.
         // The rule key is the last component of the application's bundle id.
         let bundle = input.bundleIdentifier()
-        guard current(token) else { return }
+        guard currentActivation() else { return }
         let app = bundle.map { String($0.split(separator: ".").last ?? "").lowercased() }
-        let access = hasAccess(input, token)
-        guard let access = access, current(token) else { return }
+        let access = input.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag))
+        guard currentActivation() else { return }
         ts_activate(ime, app)
+        guard currentActivation() else { return }
+        owner = ObjectIdentifier(input as AnyObject)
         _ = recent(["type": "enable", "enabled": access])
     }
 

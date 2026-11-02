@@ -58,6 +58,7 @@ struct ControllerTests {
             ("capture_same_owner_reentrancy", testCaptureSameOwnerReentrancy),
             ("historical_same_owner_reentrancy", testHistoricalSameOwnerReentrancy),
             ("ordinary_same_owner_reentrancy", testOrdinarySameOwnerReentrancy),
+            ("activation_same_owner_reentrancy", testActivationSameOwnerReentrancy),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
             ("empty_mark_bounds", testEmptyMarkBounds)
         ]
@@ -1309,6 +1310,31 @@ struct ControllerTests {
                     continueB(b, controller)
                 }
             }
+        }
+    }
+
+    private static func testActivationSameOwnerReentrancy() {
+        for read in 1...2 {
+            let client = RecordingClient(textViewText: "A:")
+            let controller = makeController(client)
+            var fired = false
+            onRead(client, number: read) {
+                fired = true
+                client.resetReadCounts()
+                precondition(!press("g", keyCode: 0, controller: controller, client: client), "activation must not publish ownership before policy initialization")
+                precondition(client.selectionReadCount + client.markedRangeReadCount + client.substringReadCount + client.lengthReadCount == 0)
+                precondition(client.setMarkedTextCallCount == 0 && client.insertTextCallCount == 0)
+                client.typeText("g") // The host handles the unchanged, unowned key once.
+            }
+            controller.activateServer(client)
+            precondition(fired && client.documentText == "A:g" && client.nativeMarkedRange.length == 0)
+            expectRange(client.nativeSelection, NSRange(location: 3, length: 0), "activation preserves host insertion")
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+            client.typeText(" ")
+            for key in "gksrnr" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            expectMark(client, at: 4, text: "한국", "subsequent initialized composition retains every input")
+            expectRange(client.nativeSelection, NSRange(location: 6, length: 0), "activation subsequent composition caret")
+            precondition(client.documentText == "A:g 한국")
         }
     }
 
