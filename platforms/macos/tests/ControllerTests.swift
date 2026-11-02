@@ -56,6 +56,8 @@ struct ControllerTests {
             ("historical_read_reentrancy", testHistoricalReadReentrancy),
             ("capture_read_reentrancy", testCaptureReadReentrancy),
             ("capture_same_owner_reentrancy", testCaptureSameOwnerReentrancy),
+            ("historical_same_owner_reentrancy", testHistoricalSameOwnerReentrancy),
+            ("ordinary_same_owner_reentrancy", testOrdinarySameOwnerReentrancy),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
             ("empty_mark_bounds", testEmptyMarkBounds)
         ]
@@ -1307,6 +1309,61 @@ struct ControllerTests {
                     continueB(b, controller)
                 }
             }
+        }
+    }
+
+    private static func testHistoricalSameOwnerReentrancy() {
+        for cycle in [true, false] {
+            for read in 1...10 {
+                let (client, controller, _) = historicalFixture(textView: true)
+                let original = client.documentText
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                var fired = false
+                onRead(client, number: read) {
+                    fired = true
+                    precondition(press("g", keyCode: 0, controller: controller, client: client))
+                    client.setReadCallback { preconditionFailure("superseded historical snapshot must stop reading") }
+                }
+                if cycle { dualShift(controller, client) }
+                else { precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client)) }
+                client.setReadCallback(nil)
+                precondition(fired, "must exercise historical getter \(read)")
+                if read <= 5 {
+                    precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+                    expectMark(client, at: 5, text: "g", "historical read preserves nested composition")
+                } else {
+                    // Pending core edits consume nested ordinary input without mutating.
+                    // The superseded proposal must be cancelled, not left blocking typing.
+                    precondition(client.documentText == original && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+                    precondition(press("g", keyCode: 0, controller: controller, client: client), "abandoned proposal must not strand ordinary input")
+                }
+                for key in "ksrnr" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                expectMark(client, at: 5, text: "한국", "historical supersession retains exact newer provenance")
+                expectRange(client.nativeSelection, NSRange(location: 7, length: 0), "historical supersession caret")
+                precondition(client.documentText == "앞😀 안한국녕 hello ")
+            }
+        }
+    }
+
+    private static func testOrdinarySameOwnerReentrancy() {
+        for read in [4, 1, 2, 3] {
+            let client = RecordingClient(textViewText: "A:")
+            let controller = makeController(client)
+            controller.activateServer(client)
+            var fired = false
+            onRead(client, number: read) {
+                fired = true
+                precondition(press("g", keyCode: 0, controller: controller, client: client))
+                if read != 4 { client.setReadCallback { preconditionFailure("superseded ordinary context must stop reading") } }
+            }
+            precondition(press("d", keyCode: 0, controller: controller, client: client), "superseded same-owner key must not fall through to host")
+            client.setReadCallback(nil)
+            precondition(fired && client.setMarkedTextCallCount == 1 && client.insertTextCallCount == 0)
+            expectMark(client, at: 2, text: "g", "ordinary read preserves nested mark")
+            for key in "ksrnr" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            expectMark(client, at: 2, text: "한국", "ordinary supersession preserves engine provenance")
+            expectRange(client.nativeSelection, NSRange(location: 4, length: 0), "ordinary supersession caret")
+            precondition(client.documentText == "A:한국")
         }
     }
 

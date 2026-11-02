@@ -278,7 +278,8 @@ class TacitController: IMKInputController {
             case .none: break
             }
         }
-        guard current(token), let before = textBeforeCaret(input, token), current(token) else { return false }
+        guard current(token) else { return false }
+        guard let before = textBeforeCaret(input, token), current(token) else { return current(token) }
         if event.modifierFlags.contains(.option), event.keyCode == 49 {
             invalidateHistory()
             guard current(token) else { return false }
@@ -327,26 +328,29 @@ class TacitController: IMKInputController {
 
     /// Optional ordinary context. Never query unreliable echoes while owning an ordinary mark.
     private func textBeforeCaret(_ input: IMKTextInput, _ token: Session) -> InputContext? {
-        guard current(token) else { return nil }
+        let revision = dispatchRevision
+        func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
+        guard uninterrupted() else { return nil }
         if composition.markedText != nil { return InputContext(text: nil, start: composition.start) }
-        guard let access = hasAccess(input, token) else { return nil }
+        let observedAccess = hasAccess(input, token)
+        guard uninterrupted(), let access = observedAccess else { return nil }
         guard access else {
             invalidateHistory()
             return InputContext(text: nil, start: nil)
         }
         let selected = input.selectedRange()
-        guard current(token) else { return nil }
+        guard uninterrupted() else { return nil }
         let marked = input.markedRange()
-        guard current(token) else { return nil }
+        guard uninterrupted() else { return nil }
         guard let _ = RecentRange(selected) else {
             invalidateHistory()
             return InputContext(text: nil, start: nil)
         }
-        if selected.length != 0 { invalidateHistory() }
         let context = InputTextContext(selected: selected, marked: marked)
         let before = context.context { input.attributedSubstring(from: $0)?.string }
-        guard current(token) else { return nil }
-        if before.text == nil { invalidateHistory() }
+        guard uninterrupted() else { return nil }
+        // Local invalidation follows the last getter, so it cannot mimic supersession.
+        if selected.length != 0 || before.text == nil { invalidateHistory() }
         return before
     }
 
@@ -384,19 +388,22 @@ class TacitController: IMKInputController {
 
     private func snapshot(_ input: IMKTextInput, _ token: Session,
                           ignoringMark: Bool = false) -> RecentSnapshot? {
-        guard hasAccess(input, token) == true, current(token) else { return nil }
+        let revision = dispatchRevision
+        func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
+        let access = hasAccess(input, token)
+        guard uninterrupted(), access == true else { return nil }
         let length = input.length()
-        guard current(token) else { return nil }
+        guard uninterrupted() else { return nil }
         let selected = input.selectedRange()
-        guard current(token) else { return nil }
+        guard uninterrupted() else { return nil }
         // Only an issued historical mark may bypass the unreliable proxy echo.
         // Final insertion and pre-opening snapshots always observe the raw mark.
         let marked = ignoringMark ? noRange : input.markedRange()
-        guard current(token) else { return nil }
+        guard uninterrupted() else { return nil }
         let result = RecentSnapshot.read(documentLength: length, selected: selected, marked: marked) {
             input.string(from: $0, actualRange: &$1)
         }
-        return current(token) ? result : nil
+        return uninterrupted() ? result : nil
     }
 
     private func historicalSnapshot(_ input: IMKTextInput, _ token: Session) -> RecentSnapshot? {
@@ -475,8 +482,9 @@ class TacitController: IMKInputController {
         let wasOpen = historicalOpen
         guard let token = session(input), current(token) else { return wasOpen ? .failed : .none }
         let revision = historyRevision
+        let dispatch = dispatchRevision
         let observedBefore = historicalSnapshot(input, token)
-        guard current(token), historyRevision == revision else { return .failed }
+        guard current(token), historyRevision == revision, dispatchRevision == dispatch else { return .failed }
         guard let before = observedBefore else {
             discard(token)
             return wasOpen ? .failed : .none
@@ -503,10 +511,19 @@ class TacitController: IMKInputController {
               proposal.caret == range.location + text.utf16.count else {
             discard(token); return .failed
         }
+        let preparedDispatch = dispatchRevision
         let observedCheck = historicalSnapshot(input, token)
-        // A reentrant ordinary shortcut can invalidate the proposal without changing
-        // clients. Never apply that stale proposal or tear down the newer context.
-        guard current(token), historyRevision == revision else { return .failed }
+        // A reentrant dispatch can supersede this proposal without changing clients.
+        // Cancel only its receipt: stale IDs cannot clear a newer core/native operation.
+        guard current(token) else { return .failed }
+        guard historyRevision == revision, dispatchRevision == preparedDispatch else {
+            let cancelled = recent(["type": "ack", "id": id, "snapshot": NSNull()])
+            if cancelled?.status == "rejected", cancelled?.reason == "postflight_mismatch" {
+                historicalOpen = false
+                historicalOwnership = nil
+            }
+            return .failed
+        }
         guard let checked = observedCheck,
               checked.documentLength == before.documentLength,
               checked.selected == before.selected, checked.marked == before.marked,

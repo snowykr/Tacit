@@ -19,7 +19,7 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
-- macOS now preserves newer same-field composition when document reads for word capture reenter input handling.
+- macOS now preserves newer same-field composition when document reads for word capture, ordinary input context or historical reconversion reenter input handling.
 - Fixed macOS recent-word reconversion losing cancellation/cycling when the IMK proxy reports an offset range despite a correctly placed host mark. Tacit uses its owned range and exact document validation, retaining the [support requirements and limits](docs/en/troubleshooting.md#q-why-wont-an-earlier-macos-word-reopen-or-why-did-its-history-disappear).
 - macOS composition now uses explicit underline attributes so IMK preserves the requested end caret instead of selecting the whole word.
 - Digits now supply their context to the following word, including after another word, so units such as `10cm` and `10fps` keep their Latin reading. Deleting an owned suffix preserves its numeric origin, while context changes and internal word splits prevent that origin from leaking to unrelated text.
