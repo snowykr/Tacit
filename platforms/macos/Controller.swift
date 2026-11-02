@@ -22,21 +22,18 @@ private struct RecentReply: Decodable {
     let reason: String?
 }
 
-/// Per-controller IMK event grammar. IMK can strip device-dependent sided bits;
-/// direction comes only from an observed all-up baseline and the exact ordered codes.
-private struct DualShiftGesture {
-    private enum Phase { case blocked, idle, first, overlapping, releasing }
+/// Grammar for a faithful IMK flagsChanged stream. IMK strips sided lowbits:
+/// an observed all-up baseline, ordered codes and phases distinguish presses and
+/// releases, not physically authenticate indistinguishable forged/lost events.
+private struct HeldShiftGesture {
+    private enum Phase { case blocked, idle, left, right }
     private var phase = Phase.blocked
-    private var first: UInt16 = 0
-    private var remaining: UInt16 = 0
     private var began: TimeInterval = 0
     private var latest: TimeInterval?
 
     // Interruption invalidates baseline evidence, but never resets the replay watermark.
     mutating func cancel() {
         phase = .blocked
-        first = 0
-        remaining = 0
         began = 0
     }
 
@@ -63,33 +60,30 @@ private struct DualShiftGesture {
         guard advanceClock(time) else { cancel(); return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.subtracting(.shift).isEmpty else { cancel(); return false }
-        let shifted = flags.contains(.shift)
-        let code = event.keyCode
-        let isShift = code == 56 || code == 60
-        // An actual chronological all-up observation rearms, including a non-Shift
-        // modifier release. It never completes a malformed or interrupted candidate.
-        if !shifted {
-            let fire = phase == .releasing && isShift && code == remaining && time <= began + 0.500
+        // Chronological all-up rearms, including a non-Shift modifier release.
+        // Releasing left never dispatches or confirms an owned mark.
+        guard flags.contains(.shift) else {
             cancel()
             phase = .idle
-            return fire
+            return false
         }
-        guard isShift else { cancel(); return false }
+        let code = event.keyCode
+        guard code == 56 || code == 60 else { cancel(); return false }
         switch phase {
         case .blocked: break
         case .idle:
-            first = code
+            guard code == 56 else { cancel(); return false }
             began = time
-            phase = .first
-        case .first:
-            guard code != first, time <= began + 0.200 else { cancel(); return false }
-            phase = .overlapping
-        case .overlapping:
-            guard time <= began + 0.500 else { cancel(); return false }
-            remaining = code == 56 ? 60 : 56
-            phase = .releasing
-        case .releasing:
-            cancel() // The only remaining transition is the distinct final all-up.
+            phase = .left
+        case .left:
+            guard code == 60 else { cancel(); return false }
+            // Track early presses too: only a later fresh right press can fire.
+            // Absolute deadlines avoid subtraction rounding at exactly 300ms.
+            phase = .right
+            return time >= began + 0.300
+        case .right:
+            guard code == 60 else { cancel(); return false } // Left up, right held.
+            phase = .left // Right up: no timer, repeat, or total left-hold limit.
         }
         return false
     }
@@ -109,7 +103,7 @@ class TacitController: IMKInputController {
     private var historyRevision: UInt64 = 0
     private var dispatchRevision: UInt64 = 0
     private var boundaryPending = false
-    private var dualShift = DualShiftGesture()
+    private var heldShift = HeldShiftGesture()
 
     deinit {
         if let ime = ime { ts_free(ime) }
@@ -204,7 +198,7 @@ class TacitController: IMKInputController {
 
     override func commitComposition(_ sender: Any!) {
         guard let ime = ime, let (input, token) = callbackSession(sender) else { return }
-        dualShift.cancel()
+        heldShift.cancel()
         if applying {
             deferredCommit = true
             return
@@ -233,15 +227,15 @@ class TacitController: IMKInputController {
               event.type == .keyDown || event.type == .flagsChanged,
               let input = sender as? IMKTextInput else { return false }
         // Capture ownership before any client read, and recheck it after every callback.
-        guard let token = session(input) else { dualShift.cancel(); return false }
-        guard current(token) else { return false }
+        guard let token = session(input) else { heldShift.suppress(event); return false }
+        guard current(token) else { heldShift.suppress(event); return false }
         if event.type == .flagsChanged {
-            if applying { dualShift.suppress(event); return false }
-            if dualShift.update(event), current(token) { dispatchCycle(input, token) }
+            if applying { heldShift.suppress(event); return false }
+            if heldShift.update(event), current(token) { dispatchCycle(input, token) }
             return false // The host always receives its original modifier event.
         }
-        if applying { dualShift.suppress(event) }
-        else { dualShift.keyDown(event) }
+        if applying { heldShift.suppress(event) }
+        else { heldShift.keyDown(event) }
 
         // Shift+Esc is an ordinary host shortcut, never historical cancel/cycle.
         if event.keyCode == 53, event.modifierFlags.contains(.shift) {
@@ -307,24 +301,34 @@ class TacitController: IMKInputController {
     }
 
     /// The same Cycle command owns current composition and historical transactions.
-    /// Final modifier release is the only event that can reach this dispatcher.
+    /// A fresh right press after the left-hold threshold reaches this dispatcher.
     private func dispatchCycle(_ input: IMKTextInput, _ token: Session) {
         guard let ime = ime, current(token) else { return }
-        if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) { return }
+        if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) {
+            if current(token) { heldShift.cancel() }
+            return
+        }
         guard current(token) else { return }
         if historicalOpen {
-            _ = historical("cycle", input)
+            if historical("cycle", input) == .failed, current(token) { heldShift.cancel() }
             return
         }
         if composition.markedText == nil {
             switch historical("cycle", input) {
-            case .applied, .failed: return
+            case .applied: return
+            case .failed:
+                if current(token) { heldShift.cancel() }
+                return
             case .none: break
             }
         }
         // Preserve the existing adjacent-window cycle when no historical target applies.
         // The core still requires its exact committed text and caret; no target is a no-op.
-        guard current(token), let before = textBeforeCaret(input, token), current(token) else { return }
+        guard current(token) else { return }
+        guard let before = textBeforeCaret(input, token), current(token) else {
+            if current(token) { heldShift.cancel() }
+            return
+        }
         dispatchRevision &+= 1
         _ = run(ts_key(ime, Kind.cycle.rawValue, 0, before.text, before.bridgeStart), input, token)
     }
@@ -384,7 +388,7 @@ class TacitController: IMKInputController {
 
     /// Security/anomaly teardown is deliberately not ordinary reset/finalization/learning.
     private func discard() {
-        dualShift.cancel()
+        heldShift.cancel()
         generation &+= 1
         composition.reset()
         historicalOwnership = nil
@@ -504,7 +508,7 @@ class TacitController: IMKInputController {
         }
         if proposal.status == "none" || proposal.status == "disabled" { return .none }
         if proposal.status == "rejected" {
-            // A policy refusal is not lost ownership. In particular a following dual Shift
+            // A policy refusal is not lost ownership. In particular a following held-left/right-tap gesture
             // must still be able to open the same unchanged occurrence.
             if !historicalOpen && proposal.reason == "escape_to_app" { return .none }
             let wasOpen = historicalOpen

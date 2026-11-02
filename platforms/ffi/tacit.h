@@ -73,9 +73,12 @@ void ts_discard(TacitHandle *h);
    Enable only for conforming document-access clients with authoritative coordinates. Retained
    provenance is transient: at most 20 occurrences, 256 ASCII letter inputs per word, 1024
    UTF-16 units per word and 16 KiB retained string payload. IDs are never reused on reset.
-   Idle open maps plain Esc and respects escape_to_app; on macOS, idle cycle maps the
-   standalone both-Shift gesture and opens regardless of that policy. macOS Shift+Esc settles
-   composition and passes through to the host, without cycling or cancelling reconversion.
+   Idle open maps plain Esc and respects escape_to_app; on macOS, idle cycle maps each
+   fresh right Shift down while left Shift remains held for >=300 ms and opens regardless of
+   that policy. Right release is required before another cycle; left release only ends
+   readiness, leaving any owned mark open for plain Enter/Esc after both Shifts are released.
+   macOS Shift+Esc settles composition and passes through to the host, without cycling or
+   cancelling reconversion. Windows/Linux retain Shift+Esc cycling.
    Active cycle cycles. Open advances to the next distinct EN/KO
    rendering of a recent owned word strictly containing the collapsed caret. No escape flag.
 
