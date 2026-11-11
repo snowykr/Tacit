@@ -22,6 +22,13 @@ private struct RecentReply: Decodable {
     let reason: String?
 }
 
+private func isNavigationKey(_ code: UInt16) -> Bool {
+    switch code {
+    case 123, 124, 125, 126, 115, 119, 116, 121: return true
+    default: return false
+    }
+}
+
 /// Grammar for a faithful IMK flagsChanged stream. IMK strips sided lowbits:
 /// an observed all-up baseline, ordered codes and phases distinguish presses and
 /// releases, not physically authenticate indistinguishable forged/lost events.
@@ -51,9 +58,19 @@ private struct HeldShiftGesture {
     }
 
     mutating func keyDown(_ event: NSEvent) {
-        cancel()
-        if advanceClock(event.timestamp), event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+        guard advanceClock(event.timestamp) else { cancel(); return }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.isEmpty {
+            cancel()
             phase = .idle
+        } else if phase == .idle, isNavigationKey(event.keyCode),
+                  flags.subtracting([.function, .numericPad]).isEmpty {
+            // Navigation flags may be event metadata, not a held Fn key.
+            // Preserve known idle only: ambiguous metadata cannot create it or
+            // revive an active/interrupted chord, including an observed Fn press.
+            return
+        } else {
+            cancel()
         }
     }
 
@@ -110,6 +127,9 @@ class TacitController: IMKInputController {
     private var historyRevision: UInt64 = 0
     private var dispatchRevision: UInt64 = 0
     private var boundaryPending = false
+    private var pendingWordProof: PendingWordProof?
+    private var pendingDelete: PendingDelete?
+    private var deleteReading = false
     private var heldShift = HeldShiftGesture()
 
     deinit {
@@ -119,6 +139,23 @@ class TacitController: IMKInputController {
     private struct Session {
         let owner: ObjectIdentifier
         let generation: UInt64
+    }
+
+    private struct PendingWordProof {
+        let session: Session
+        let id: String
+        let range: NSRange
+        let word: String
+        let delimiter: String
+        let dispatchRevision: UInt64
+        let historyRevision: UInt64
+    }
+
+    private struct PendingDelete {
+        let session: Session
+        let id: String
+        let dispatchRevision: UInt64
+        let historyRevision: UInt64
     }
 
     private struct PendingHistoricalEdit {
@@ -210,6 +247,8 @@ class TacitController: IMKInputController {
             deferredCommit = true
             return
         }
+        if pendingDelete != nil { settleDelete(input, token) }
+        guard current(token) else { return }
         if historicalOpen {
             heldShift.cancel()
             _ = historical("confirm", input)
@@ -238,6 +277,9 @@ class TacitController: IMKInputController {
         // Capture ownership before any client read, and recheck it after every callback.
         guard let token = session(input) else { heldShift.suppress(event); return false }
         guard current(token) else { heldShift.suppress(event); return false }
+        if !applying, pendingDelete != nil { settleDelete(input, token) }
+        guard current(token) else { heldShift.suppress(event); return false }
+        if applying && deleteReading { dispatchRevision &+= 1 }
         if event.type == .flagsChanged {
             if applying { heldShift.suppress(event); return false }
             if heldShift.update(event), current(token) { dispatchCycle(input, token) }
@@ -299,14 +341,20 @@ class TacitController: IMKInputController {
         }
         // Navigation alone retains anchors. Observed editing/shortcuts conservatively drop
         // history rather than trying to rebase external mutations or infer their identity.
-        let navigation = [UInt16(123), 124, 125, 126, 115, 119, 116, 121].contains(event.keyCode)
+        let navigation = isNavigationKey(event.keyCode)
         let shortcuts = navigation ? mods.subtracting(.function) : mods
-        if kind == .delete || (kind == .other && !navigation) || !shortcuts.isEmpty {
+        let candidateDelete = kind == .delete && composition.markedText == nil &&
+            event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+        if !candidateDelete && (kind == .delete || (kind == .other && !navigation) || !shortcuts.isEmpty) {
             invalidateHistory()
         }
         guard current(token) else { return false }
         dispatchRevision &+= 1
-        return run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token)
+        let consumed = run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token)
+        guard candidateDelete, current(token) else { return consumed }
+        if consumed { invalidateHistory(); return consumed }
+        prepareDelete(input, token)
+        return false
     }
 
     /// The same Cycle command owns current composition and historical transactions.
@@ -386,12 +434,74 @@ class TacitController: IMKInputController {
         return try? JSONDecoder().decode(RecentReply.self, from: Data(bytes: reply, count: count))
     }
 
+    private func sameSnapshot(_ a: RecentSnapshot?, _ b: RecentSnapshot?) -> Bool {
+        guard let a = a, let b = b else { return false }
+        return a.documentLength == b.documentLength && a.start == b.start &&
+            a.selected == b.selected && a.marked == b.marked && a.text.utf16.elementsEqual(b.text.utf16)
+    }
+
+    private func prepareDelete(_ input: IMKTextInput, _ token: Session) {
+        let revision = dispatchRevision
+        let history = historyRevision
+        applying = true
+        deleteReading = true
+        deferredCommit = false
+        let first = snapshot(input, token)
+        let second = snapshot(input, token)
+        guard current(token) else { return }
+        deleteReading = false
+        let commit = deferredCommit
+        let uninterrupted = dispatchRevision == revision && historyRevision == history && !commit
+        applying = false
+        deferredCommit = false
+        guard uninterrupted, let first = first, sameSnapshot(first, second) else {
+            invalidateHistory()
+            if commit { commitComposition(input) }
+            return
+        }
+        let reply = recent(["type": "delete_prepare", "snapshot": first.json])
+        guard current(token), dispatchRevision == revision, historyRevision == history,
+              reply?.status == "delete_ready", let id = reply?.id else {
+            if current(token) { invalidateHistory() }
+            return
+        }
+        pendingDelete = PendingDelete(session: token, id: id, dispatchRevision: revision, historyRevision: history)
+    }
+
+    private func settleDelete(_ input: IMKTextInput, _ token: Session) {
+        guard let pending = pendingDelete else { return }
+        pendingDelete = nil
+        guard pending.session.owner == token.owner, pending.session.generation == token.generation,
+              pending.dispatchRevision == dispatchRevision, pending.historyRevision == historyRevision else {
+            invalidateHistory(); return
+        }
+        applying = true
+        deleteReading = true
+        deferredCommit = false
+        let first = snapshot(input, token)
+        let second = snapshot(input, token)
+        guard current(token) else { return }
+        deleteReading = false
+        let commit = deferredCommit
+        let uninterrupted = pending.dispatchRevision == dispatchRevision && pending.historyRevision == historyRevision && !commit
+        applying = false
+        deferredCommit = false
+        let observed: RecentSnapshot? = uninterrupted && sameSnapshot(first, second) ? first : nil
+        let reply = recent(["type": "delete_ack", "id": pending.id,
+                            "snapshot": observed.map { $0.json as Any } ?? NSNull()])
+        guard current(token) else { return }
+        if reply?.status != "accepted" { invalidateHistory() }
+        if commit { commitComposition(input) }
+    }
+
     private func invalidateHistory() {
         dispatchRevision &+= 1
         historyRevision &+= 1
         historicalOwnership = nil
         historicalOpen = false
         boundaryPending = false
+        pendingWordProof = nil
+        pendingDelete = nil
         _ = recent(["type": "invalidate"])
     }
 
@@ -403,13 +513,17 @@ class TacitController: IMKInputController {
         historicalOwnership = nil
         historicalOpen = false
         boundaryPending = false
+        pendingWordProof = nil
+        pendingDelete = nil
+        deleteReading = false
         deferredCommit = false
         applying = false
         if let ime = ime { ts_discard(ime) }
     }
 
     private func snapshot(_ input: IMKTextInput, _ token: Session,
-                          ignoringMark: Bool = false) -> RecentSnapshot? {
+                          ignoringMark: Bool = false,
+                          onUnavailableExtent: (() -> Void)? = nil) -> RecentSnapshot? {
         let revision = dispatchRevision
         func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
         let access = hasAccess(input, token)
@@ -422,6 +536,12 @@ class TacitController: IMKInputController {
         // Final insertion and pre-opening snapshots always observe the raw mark.
         let marked = ignoringMark ? noRange : input.markedRange()
         guard uninterrupted() else { return nil }
+        // Classify this existing observation, not a second probe or an invented
+        // document end. Ordinary adjacent conversion has its own exact receipt.
+        if length == 0, let selection = RecentRange(selected), selection.length == 0,
+           selection.location > 0, RecentRange.isAbsentMark(marked) {
+            onUnavailableExtent?()
+        }
         let result = RecentSnapshot.read(documentLength: length, selected: selected, marked: marked) {
             input.string(from: $0, actualRange: &$1)
         }
@@ -448,14 +568,28 @@ class TacitController: IMKInputController {
     /// False stops a superseded caller without discarding its newer same-owner operation.
     private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) -> Bool {
         let revision = dispatchRevision
-        func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
+        let history = historyRevision
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == revision && historyRevision == history
+        }
         guard uninterrupted() else { return false }
         guard let capture = recent(["type": "capture"]) else { discard(token); return false }
-        guard capture.status == "capture" else { boundaryPending = false; return true }
+        guard capture.status == "capture" else {
+            boundaryPending = false
+            pendingWordProof = nil
+            return true
+        }
         guard let id = capture.id, let stage = capture.stage, let word = capture.text,
               let delimiter = capture.boundary, let range = capture.range?.native,
-              (stage == "boundary") == boundary else { return true }
+              (stage == "boundary") == boundary else {
+            boundaryPending = false
+            pendingWordProof = nil
+            return true
+        }
+        // Claim before any client callback so a nested event cannot consume this receipt.
+        let proof = pendingWordProof
         boundaryPending = false
+        pendingWordProof = nil
         let extra = boundary ? delimiter.utf16.count : 0
         guard extra <= 2, range.length <= 1024, range.location < NSNotFound - range.length - extra else {
             discard(token); return false
@@ -471,9 +605,35 @@ class TacitController: IMKInputController {
         var actual = noRange
         let text = input.string(from: requested, actualRange: &actual)
         guard uninterrupted() else { return false }
+        let expected = word + (boundary ? delimiter : "")
+        func exact(_ a: String, _ b: String) -> Bool { Array(a.utf16) == Array(b.utf16) }
+        let proven = boundary && proof.map {
+            $0.session.owner == token.owner && $0.session.generation == token.generation &&
+            $0.id == id && $0.range == range && exact($0.word, word) &&
+            exact($0.delimiter, delimiter) && $0.dispatchRevision == revision &&
+            $0.historyRevision == history
+        } == true
+        var stable = true
+        if proven {
+            let selectedAgain = input.selectedRange()
+            guard uninterrupted() else { return false }
+            let markedAgain = input.markedRange()
+            guard uninterrupted() else { return false }
+            var actualAgain = noRange
+            let textAgain = input.string(from: requested, actualRange: &actualAgain)
+            guard uninterrupted() else { return false }
+            stable = selectedAgain == selected && markedAgain == marked && actualAgain == actual &&
+                textAgain.map { value in text.map { exact(value, $0) } ?? false } == true
+        }
+        let units = Array(expected.utf16)
+        let offset = selected.location >= requested.location ? selected.location - requested.location : -1
+        let scalarBoundary = offset >= 0 && offset <= units.count &&
+            (offset == 0 || offset == units.count || !(0xD800...0xDBFF).contains(units[offset - 1]) ||
+             !(0xDC00...0xDFFF).contains(units[offset]))
+        let validSelection = selected.length == 0 &&
+            (selected.location == NSMaxRange(requested) || (proven && scalarBoundary))
         let observation: [String: Any]?
-        if let text = text, actual == requested, text == word + (boundary ? delimiter : ""),
-           selected == NSRange(location: NSMaxRange(requested), length: 0),
+        if let text = text, actual == requested, exact(text, expected), stable, validSelection,
            RecentRange.isAbsentMark(marked),
            let selection = RecentRange(selected),
            let observed = RecentRange(actual) {
@@ -485,16 +645,21 @@ class TacitController: IMKInputController {
         let reply = recent(["type": "capture_ack", "id": id, "stage": stage,
                             "observation": observation.map { $0 as Any } ?? NSNull()])
         guard reply?.status == "accepted" else {
-            // Navigation before the next event cannot acknowledge this pending occurrence,
-            // but does not destroy older, already acknowledged occurrences. Core removes
-            // only this unacknowledged capture. Changed text/access remains an anomaly.
-            if boundary, reply?.status == "rejected", text == word + delimiter,
+            // A failed pending receipt removes only its unacknowledged occurrence when
+            // the observed document is otherwise intact. Changed text/access is anomalous.
+            if boundary, reply?.status == "rejected", stable,
+               text.map({ exact($0, word + delimiter) }) == true,
                actual == requested, RecentRange.isAbsentMark(marked),
                let _ = RecentRange(selected), selected.length == 0 { return true }
             discard(token)
             return false
         }
         boundaryPending = stage == "word" && !delimiter.isEmpty
+        if boundaryPending {
+            pendingWordProof = PendingWordProof(session: token, id: id, range: range, word: word,
+                                               delimiter: delimiter, dispatchRevision: revision,
+                                               historyRevision: history)
+        }
         return true
     }
 
@@ -505,9 +670,21 @@ class TacitController: IMKInputController {
         guard let token = session(input), current(token) else { return wasOpen ? .failed : .none }
         let revision = historyRevision
         let dispatch = dispatchRevision
-        let observedBefore = historicalSnapshot(input, token)
+        var unavailableExtent = false
+        let observedBefore: RecentSnapshot?
+        if !wasOpen, historicalOwnership == nil, action == "open" {
+            observedBefore = snapshot(input, token, onUnavailableExtent: { unavailableExtent = true })
+        } else {
+            observedBefore = historicalSnapshot(input, token)
+        }
         guard current(token), historyRevision == revision, dispatchRevision == dispatch else { return .failed }
         guard let before = observedBefore else {
+            if !wasOpen, historicalOwnership == nil, action == "open", unavailableExtent {
+                // No historical operation started. Retire only its provenance;
+                // ordinary Esc still validates its exact adjacent text and caret.
+                invalidateHistory()
+                return .none
+            }
             discard(token)
             return wasOpen ? .failed : .none
         }

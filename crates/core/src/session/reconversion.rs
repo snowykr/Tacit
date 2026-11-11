@@ -125,6 +125,13 @@ pub enum RecentRequest {
         id: String,
         snapshot: Option<Snapshot>,
     },
+    DeletePrepare {
+        snapshot: Snapshot,
+    },
+    DeleteAck {
+        id: String,
+        snapshot: Option<Snapshot>,
+    },
     Invalidate,
 }
 
@@ -153,6 +160,13 @@ impl<'de> Deserialize<'de> for RecentRequest {
                 id: String,
                 snapshot: Option<Snapshot>,
             },
+            DeletePrepare {
+                snapshot: Snapshot,
+            },
+            DeleteAck {
+                id: String,
+                snapshot: Option<Snapshot>,
+            },
             Invalidate {},
         }
 
@@ -170,6 +184,8 @@ impl<'de> Deserialize<'de> for RecentRequest {
             },
             Wire::Prepare { action, snapshot } => Self::Prepare { action, snapshot },
             Wire::Ack { id, snapshot } => Self::Ack { id, snapshot },
+            Wire::DeletePrepare { snapshot } => Self::DeletePrepare { snapshot },
+            Wire::DeleteAck { id, snapshot } => Self::DeleteAck { id, snapshot },
             Wire::Invalidate {} => Self::Invalidate,
         })
     }
@@ -195,6 +211,9 @@ pub enum RecentReply {
         range: RecentRange,
         text: String,
         caret: i64,
+    },
+    DeleteReady {
+        id: String,
     },
     Accepted,
     Rejected {
@@ -296,6 +315,12 @@ struct Pending {
     before: Snapshot,
 }
 
+struct PendingDelete {
+    id: u64,
+    occurrence: u64,
+    before: Snapshot,
+}
+
 pub(super) struct Recent {
     enabled: bool,
     next_id: Option<u64>,
@@ -304,6 +329,7 @@ pub(super) struct Recent {
     capture: Option<Capture>,
     open: Option<Open>,
     pending: Option<Pending>,
+    delete: Option<PendingDelete>,
 }
 
 impl Default for Recent {
@@ -316,6 +342,7 @@ impl Default for Recent {
             capture: None,
             open: None,
             pending: None,
+            delete: None,
         }
     }
 }
@@ -333,6 +360,7 @@ impl Recent {
         self.capture = None;
         self.open = None;
         self.pending = None;
+        self.delete = None;
     }
 
     pub(super) fn clear_origin(&mut self) {
@@ -393,6 +421,9 @@ impl InputSession {
     /// The sole historical request boundary. Callers enable it only with authoritative
     /// document coordinates, and apply Edit replies synchronously before sending Ack.
     pub fn recent_request(&mut self, request: RecentRequest) -> RecentReply {
+        if self.recent.delete.is_some() && !matches!(&request, RecentRequest::DeleteAck { .. }) {
+            self.recent.clear();
+        }
         match request {
             RecentRequest::Enable { enabled } => {
                 self.recent.clear();
@@ -416,12 +447,14 @@ impl InputSession {
             } => self.recent_capture_ack(&id, stage, observation),
             RecentRequest::Prepare { action, snapshot } => self.recent_prepare(action, snapshot),
             RecentRequest::Ack { id, snapshot } => self.recent_ack(&id, snapshot),
+            RecentRequest::DeletePrepare { snapshot } => self.recent_delete_prepare(snapshot),
+            RecentRequest::DeleteAck { id, snapshot } => self.recent_delete_ack(&id, snapshot),
         }
     }
 
     /// Ordinary keys/mode/pause/commit cannot bypass a proposed or open historical edit.
     pub fn recent_busy(&self) -> bool {
-        self.recent.open.is_some() || self.recent.pending.is_some()
+        self.recent.open.is_some() || self.recent.pending.is_some() || self.recent.delete.is_some()
     }
 
     /// Same-field composition termination. False means historical termination is required
@@ -662,11 +695,20 @@ impl InputSession {
                 && utf16_len(&o.text) == expected_length
                 && expected_length <= MAX_WORD + 2
                 && o.marked.is_none()
-                && o.selected
-                    == (RecentRange {
-                        location: expected_range.end().unwrap(),
-                        length: 0,
-                    })
+                && (if stage == CaptureStage::Boundary && !c.flipped {
+                    o.selected.length == 0
+                        && o.selected.location >= expected_range.location
+                        && o.selected.location <= expected_range.end().unwrap()
+                        && usize::try_from(o.selected.location - expected_range.location)
+                            .ok()
+                            .is_some_and(|offset| byte_at(&o.text, offset).is_some())
+                } else {
+                    o.selected
+                        == (RecentRange {
+                            location: expected_range.end().unwrap(),
+                            length: 0,
+                        })
+                })
                 && if stage == CaptureStage::Boundary {
                     o.text.strip_prefix(&c.text) == Some(e.boundary.as_str())
                 } else {
@@ -725,6 +767,144 @@ impl InputSession {
         None
     }
 
+    fn recent_delete_prepare(&mut self, snapshot: Snapshot) -> RecentReply {
+        if !self.policy.enabled
+            || self.paused
+            || self.recent_busy()
+            || !self.word.is_empty()
+            || self.is_converting()
+            || self.recent.capture.is_some()
+            || !snapshot.valid()
+            || snapshot.selected.length != 0
+            || snapshot.marked.is_some()
+        {
+            self.recent.clear();
+            return rejected("delete_preflight");
+        }
+        let caret = snapshot.selected.location;
+        let Some(entry) = self.recent.entries.iter().find(|e| {
+            e.ready
+                && e.range.end().is_some_and(|end| {
+                    end <= caret
+                        && snapshot
+                            .slice(RecentRange {
+                                location: end,
+                                length: caret - end,
+                            })
+                            .is_some_and(|run| run.chars().all(boundary))
+                })
+                && snapshot.slice(e.range) == Some(e.text.as_str())
+                && edges(&snapshot, e, e.range)
+        }) else {
+            self.recent.clear();
+            return rejected("delete_preflight");
+        };
+        let occurrence = entry.id;
+        let Some(id) = self.recent.id() else {
+            self.recent.clear();
+            return rejected("id_exhausted");
+        };
+        self.recent.delete = Some(PendingDelete {
+            id,
+            occurrence,
+            before: snapshot,
+        });
+        RecentReply::DeleteReady { id: id.to_string() }
+    }
+
+    fn recent_delete_ack(&mut self, id: &str, snapshot: Option<Snapshot>) -> RecentReply {
+        let Some(pending) = self.recent.delete.as_ref() else {
+            return rejected("stale_delete");
+        };
+        if parse_id(id) != Some(pending.id) {
+            return rejected("stale_delete");
+        }
+        let valid = snapshot.as_ref().is_some_and(|after| {
+            self.recent
+                .entry(pending.occurrence)
+                .is_some_and(|entry| delete_postflight(&pending.before, after, entry))
+        });
+        if !valid {
+            self.recent.clear();
+            return rejected("delete_postflight");
+        }
+        let pending = self.recent.delete.take().unwrap();
+        let after = snapshot.unwrap();
+        let entry = self.recent.entry(pending.occurrence).unwrap();
+        let old_end = entry.range.end().unwrap();
+        let entry_start = entry.range.location;
+        let new_end = after.selected.location.min(old_end);
+        let shortened = new_end < old_end;
+        let prefix = after
+            .slice(RecentRange {
+                location: entry.range.location,
+                length: new_end - entry.range.location,
+            })
+            .unwrap();
+        let keys = if shortened && valid_word(prefix) {
+            let mut found = None;
+            let mut count = 0;
+            for (index, _) in entry.keys.char_indices().skip(1) {
+                let keys = &entry.keys[..index];
+                if self.engine.render(keys, entry.language) == prefix {
+                    count += 1;
+                    found = Some(keys);
+                }
+            }
+            if count == 1 {
+                found.map(str::to_owned)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let witness = boundary_witness(&after, new_end).unwrap();
+        let old_payload = entry.payload();
+        let new_payload = keys.as_ref().map_or(entry.keys.len(), String::len)
+            + if shortened {
+                prefix.len()
+            } else {
+                entry.text.len()
+            }
+            + entry.left.len()
+            + witness.len();
+        let keep = !shortened || keys.is_some();
+        let occurrence = pending.occurrence;
+        self.recent.entries.retain(|e| {
+            (keep && e.id == occurrence)
+                || (e.id != occurrence && e.range.end().is_some_and(|n| n <= entry_start))
+        });
+        if keep
+            && !self.recent.room(
+                new_payload.saturating_sub(old_payload),
+                Some(occurrence),
+                false,
+            )
+        {
+            self.recent.entries.retain(|e| e.id != occurrence);
+            self.recent.origin = None;
+            return RecentReply::Accepted;
+        }
+        if keep {
+            let entry = self
+                .recent
+                .entries
+                .iter_mut()
+                .find(|e| e.id == occurrence)
+                .unwrap();
+            if let Some(keys) = keys {
+                entry.keys = keys;
+                entry.text = prefix.to_owned();
+                entry.range.length = new_end - entry.range.location;
+                entry.baseline = entry.language;
+            }
+            entry.boundary = witness;
+        }
+        self.recent.origin = None;
+        RecentReply::Accepted
+    }
+
     fn recent_prepare(&mut self, action: RecentAction, snapshot: Snapshot) -> RecentReply {
         if self.recent.pending.is_some() {
             return rejected("edit_pending");
@@ -758,7 +938,7 @@ impl InputSession {
             }
             let caret = snapshot.selected.location;
             let Some(e) = self.recent.entries.iter().find(|e| {
-                e.ready && e.range.location < caret && e.range.end().is_some_and(|end| caret < end)
+                e.ready && e.range.location < caret && e.range.end().is_some_and(|end| caret <= end)
             }) else {
                 return RecentReply::None;
             };
@@ -977,6 +1157,86 @@ fn edges(snapshot: &Snapshot, e: &Entry, range: RecentRange) -> bool {
             .is_some_and(boundary)
     };
     left_ok && right_ok
+}
+
+fn delete_postflight(before: &Snapshot, after: &Snapshot, entry: &Entry) -> bool {
+    if !after.valid() || after.marked.is_some() || after.selected.length != 0 {
+        return false;
+    }
+    let old_caret = before.selected.location;
+    let caret = after.selected.location;
+    let Some(delta) = old_caret.checked_sub(caret).filter(|n| *n > 0) else {
+        return false;
+    };
+    if before.document_length.checked_sub(delta) != Some(after.document_length)
+        || caret < entry.range.location
+    {
+        return false;
+    }
+    let Some(deleted) = before.slice(RecentRange {
+        location: caret,
+        length: delta,
+    }) else {
+        return false;
+    };
+    // Without a grapheme segmenter, accept one scalar or the well-defined CRLF cluster;
+    // unknown multi-scalar clusters are conservatively retired rather than guessed.
+    if deleted.chars().count() != 1 && deleted != "\r\n" {
+        return false;
+    }
+    let end = entry.range.end().unwrap();
+    if old_caret > end && caret < end {
+        return false;
+    }
+    let new_end = end.min(caret);
+    if boundary_witness(after, new_end).is_none() {
+        return false;
+    }
+    let start = before.start.max(after.start);
+    let prefix = RecentRange {
+        location: start,
+        length: caret - start,
+    };
+    if prefix.length < 0
+        || start > entry.range.location
+        || before.slice(prefix).is_none()
+        || before.slice(prefix) != after.slice(prefix)
+    {
+        return false;
+    }
+    let Some(before_end) = before.end() else {
+        return false;
+    };
+    let Some(after_end) = after.end() else {
+        return false;
+    };
+    let Some(translated_end) = after_end.checked_add(delta) else {
+        return false;
+    };
+    let suffix_end = before_end.min(translated_end);
+    let suffix = RecentRange {
+        location: old_caret,
+        length: suffix_end - old_caret,
+    };
+    let shifted = RecentRange {
+        location: caret,
+        length: suffix.length,
+    };
+    suffix.length >= 0
+        && before.slice(suffix).is_some()
+        && before.slice(suffix) == after.slice(shifted)
+        && (entry.range.location == 0 || start < entry.range.location)
+        && (old_caret == before.document_length || suffix.length > 0)
+}
+
+fn boundary_witness(snapshot: &Snapshot, end: i64) -> Option<String> {
+    if end == snapshot.document_length {
+        return Some(String::new());
+    }
+    let offset = usize::try_from(end.checked_sub(snapshot.start)?).ok()?;
+    let byte = byte_at(&snapshot.text, offset)?;
+    let ch = snapshot.text.get(byte..)?.chars().next()?;
+    boundary(ch).then(|| ch.to_string())
 }
 
 fn postflight(p: &Pending, after: &Snapshot) -> bool {

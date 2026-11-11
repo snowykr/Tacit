@@ -209,6 +209,410 @@ fn range_with_boundary(r: RecentRange, boundary: &str, stage: CaptureStage) -> R
     )
 }
 
+fn owned_backspace(r: &mut Rig, units: i64) -> String {
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    let RecentReply::DeleteReady { id } = r.session.recent_request(RecentRequest::DeletePrepare {
+        snapshot: r.doc.snapshot(),
+    }) else {
+        panic!("missing deletion receipt")
+    };
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - units, units), "", false);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id: id.clone(),
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    id
+}
+
+#[test]
+fn repeated_boundary_deletes_preserve_owned_word_and_earlier_entry() {
+    for extra in [" ", "\n", "!", "\t"] {
+        let mut r = Rig::new();
+        r.doc.insert_text("😀 ", None);
+        r.word("hello");
+        r.word("dkssud");
+        r.doc.insert_text(extra, None);
+        r.doc.insert_text(" suffix", None);
+        r.doc.selected.location -= 7;
+        owned_backspace(&mut r, 1);
+        owned_backspace(&mut r, 1);
+        r.edit(RecentAction::Cycle);
+        r.edit(RecentAction::Cancel);
+        r.doc.selected = range(4, 0);
+        r.edit(RecentAction::Cycle);
+        r.edit(RecentAction::Cancel);
+        assert!(r.engine.pending().is_empty());
+    }
+}
+
+#[test]
+fn unique_rendered_original_key_prefix_survives_word_suffix_delete() {
+    let mut r = Rig::new();
+    r.doc.insert_text("😀 ", None);
+    r.word("hello");
+    r.word("dkssud");
+    owned_backspace(&mut r, 1);
+    owned_backspace(&mut r, 1);
+    assert_eq!(r.doc.text, "😀 hello 안");
+    r.edit(RecentAction::Cycle);
+    assert_eq!(r.doc.text, "😀 hello dks");
+    r.edit(RecentAction::Cancel);
+    assert!(r.engine.pending().is_empty());
+    r.edit(RecentAction::Cycle);
+    let receipt = r.edit(RecentAction::Confirm);
+    assert_eq!(r.engine.pending().get("dks"), Some(&Language::English));
+    assert!(!r.engine.pending().contains_key("dkssud"));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::Ack {
+            id: receipt,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    assert_eq!(r.engine.pending().get("dks"), Some(&Language::English));
+    r.doc.selected = range(4, 0);
+    r.edit(RecentAction::Cycle);
+    r.edit(RecentAction::Cancel);
+}
+
+#[test]
+fn shortened_prefix_keeps_original_case_through_reopening() {
+    let mut r = Rig::new();
+    r.word("Hello");
+    owned_backspace(&mut r, 1);
+    owned_backspace(&mut r, 1);
+    assert_eq!(r.doc.text, "Hell");
+    r.edit(RecentAction::Cycle);
+    assert_ne!(r.doc.text, "Hell");
+    r.edit(RecentAction::Cycle);
+    assert_eq!(r.doc.text, "Hell");
+    r.edit(RecentAction::Confirm);
+    assert!(r.engine.pending().is_empty());
+}
+
+#[test]
+fn corrected_then_shortened_prefix_uses_visible_learning_baseline() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    r.doc.selected = range(2, 0);
+    r.edit(RecentAction::Cycle);
+    r.edit(RecentAction::Confirm);
+    assert_eq!(r.doc.text, "dkssud ");
+    assert_eq!(r.engine.pending().get("dkssud"), Some(&Language::English));
+    owned_backspace(&mut r, 1);
+    assert_eq!(
+        r.engine.pending().get("dkssud"),
+        Some(&Language::English),
+        "delete must not settle a second whole-word correction"
+    );
+    assert_eq!(r.doc.text, "dkssu ");
+    r.edit(RecentAction::Cycle);
+    assert_eq!(r.doc.text, "안녀 ");
+    let receipt = r.edit(RecentAction::Confirm);
+    assert_eq!(r.engine.pending().get("dkssu"), Some(&Language::Korean));
+    // This rig has no store path: each learn starts from the existing stateless
+    // policy. The new correction belongs to the retained prefix, not the old keys.
+    assert!(!r.engine.pending().contains_key("dkssud"));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::Ack {
+            id: receipt,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    assert_eq!(r.engine.pending().get("dkssu"), Some(&Language::Korean));
+}
+
+struct AmbiguousPrefix;
+impl DecisionEngine for AmbiguousPrefix {
+    fn decide(&self, keys: &str, _: &DecisionContext) -> Decision {
+        Decision {
+            language: Language::English,
+            confidence: 1.0,
+            output: self.render(keys, Language::English),
+            explanation: String::new(),
+            runner_up: None,
+        }
+    }
+    fn render(&self, keys: &str, language: Language) -> String {
+        if language == Language::English {
+            if keys.len() < 3 {
+                "a".into()
+            } else {
+                "ab".into()
+            }
+        } else {
+            keys.into()
+        }
+    }
+}
+
+#[test]
+fn ambiguous_prefix_drops_only_edited_occurrence() {
+    let mut r = Rig::with_engine(Arc::new(LearningEngine::new(
+        Box::new(AmbiguousPrefix),
+        None,
+    )));
+    r.word("abc");
+    r.word("abc");
+    owned_backspace(&mut r, 1);
+    owned_backspace(&mut r, 1);
+    assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+    assert!(r.engine.pending().is_empty());
+    r.doc.selected = range(1, 0);
+    assert!(matches!(
+        r.prepare(RecentAction::Cycle),
+        RecentReply::Edit { .. }
+    ));
+}
+
+#[test]
+fn crlf_grapheme_boundary_delete_preserves_word() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    r.doc.insert_text("\r\n", None);
+    owned_backspace(&mut r, 2);
+    owned_backspace(&mut r, 1);
+    r.edit(RecentAction::Cycle);
+    r.edit(RecentAction::Cancel);
+}
+
+#[test]
+fn clipped_postflight_cannot_retain_origin_zero_word() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    let RecentReply::DeleteReady { id } = r.session.recent_request(RecentRequest::DeletePrepare {
+        snapshot: r.doc.snapshot(),
+    }) else {
+        panic!("missing deletion receipt")
+    };
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - 1, 1), "", false);
+    let mut after = r.doc.snapshot();
+    after.start = 1;
+    after.text = "녕".into();
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id,
+            snapshot: Some(after),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+}
+
+#[test]
+fn multi_scalar_non_grapheme_delete_is_rejected() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    r.doc.insert_text(" ", None);
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    let RecentReply::DeleteReady { id } = r.session.recent_request(RecentRequest::DeletePrepare {
+        snapshot: r.doc.snapshot(),
+    }) else {
+        panic!("missing deletion receipt")
+    };
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - 2, 2), "", false);
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    r.doc.selected = range(1, 0);
+    assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+}
+
+#[test]
+fn stale_delete_ack_does_not_consume_pending_receipt() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    let RecentReply::DeleteReady { id } = r.session.recent_request(RecentRequest::DeletePrepare {
+        snapshot: r.doc.snapshot(),
+    }) else {
+        panic!("missing deletion receipt")
+    };
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id: "999999".into(),
+            snapshot: None,
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - 1, 1), "", false);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id: id.clone(),
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+}
+
+#[test]
+fn native_owned_space_delete_receipt_preserves_word_only_after_exact_postflight() {
+    let mut r = Rig::new();
+    r.doc.insert_text("앞😀 ", None);
+    r.word("dkssud");
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    let RecentReply::DeleteReady { id } = r.session.recent_request(RecentRequest::DeletePrepare {
+        snapshot: r.doc.snapshot(),
+    }) else {
+        panic!("missing deletion receipt")
+    };
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - 1, 1), "", false);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DeleteAck {
+            id,
+            snapshot: Some(r.doc.snapshot())
+        }),
+        RecentReply::Accepted
+    );
+    r.edit(RecentAction::Cycle);
+    r.edit(RecentAction::Confirm);
+    assert_eq!(r.doc.text, "앞😀 dkssud");
+}
+
+#[test]
+fn native_delete_receipt_rejects_unowned_and_changed_postflights_without_learning() {
+    for mutation in 1..6 {
+        let mut r = Rig::new();
+        r.word("dkssud");
+        assert!(!r.session.handle(Key::Delete, &mut r.doc));
+        let reply = r.session.recent_request(RecentRequest::DeletePrepare {
+            snapshot: r.doc.snapshot(),
+        });
+        {
+            let RecentReply::DeleteReady { id } = reply else {
+                panic!("missing receipt")
+            };
+            let caret = r.doc.selected.location;
+            r.doc.replace(range(caret - 1, 1), "", false);
+            let mut after = r.doc.snapshot();
+            match mutation {
+                1 => after.text.push('x'),
+                2 => after.marked = Some(range(0, 1)),
+                3 => after.selected.location -= 1,
+                4 => after.document_length += 1,
+                5 => after.text = "변경".into(),
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                r.session.recent_request(RecentRequest::DeleteAck {
+                    id,
+                    snapshot: Some(after)
+                }),
+                RecentReply::Rejected { .. }
+            ));
+        }
+        r.doc.selected = range(1, 0);
+        assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+        assert!(r.engine.pending().is_empty());
+    }
+}
+
+#[test]
+fn unacknowledged_word_boundary_delete_does_not_preserve_history() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    let at = r.doc.selected.location;
+    r.doc.replace(range(at - 1, 1), "", false);
+    assert!(!r.session.handle(Key::Delete, &mut r.doc));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::DeletePrepare {
+            snapshot: r.doc.snapshot()
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    r.doc.selected = range(1, 0);
+    assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+    assert!(r.engine.pending().is_empty());
+}
+
+#[test]
+fn delete_preflight_rejects_selection_foreign_mark_and_partial_snapshot() {
+    for mutation in 0..3 {
+        let mut r = Rig::new();
+        r.word("dkssud");
+        assert!(!r.session.handle(Key::Delete, &mut r.doc));
+        let mut before = r.doc.snapshot();
+        match mutation {
+            0 => before.selected.length = 1,
+            1 => before.marked = Some(range(0, 1)),
+            2 => {
+                before.start = 1;
+                before.text = "녕 ".into();
+            }
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::DeletePrepare { snapshot: before }),
+            RecentReply::Rejected { .. }
+        ));
+        r.doc.selected = range(1, 0);
+        assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+        assert!(r.engine.pending().is_empty());
+    }
+}
+
+#[test]
+fn delete_receipt_rejects_merging_suffix_changed_context_and_replay() {
+    for suffix in ["x", "!"] {
+        let mut r = Rig::new();
+        r.word("dkssud");
+        let caret = r.doc.selected.location;
+        r.doc.insert_text(suffix, None);
+        r.doc.selected = range(caret, 0);
+        assert!(!r.session.handle(Key::Delete, &mut r.doc));
+        let RecentReply::DeleteReady { id } =
+            r.session.recent_request(RecentRequest::DeletePrepare {
+                snapshot: r.doc.snapshot(),
+            })
+        else {
+            panic!("missing receipt")
+        };
+        r.doc.replace(range(caret - 1, 1), "", false);
+        if suffix == "!" {
+            r.doc.replace(range(caret - 1, 1), "?", false);
+            r.doc.selected = range(caret - 1, 0);
+        }
+        assert!(matches!(
+            r.session.recent_request(RecentRequest::DeleteAck {
+                id: id.clone(),
+                snapshot: Some(r.doc.snapshot())
+            }),
+            RecentReply::Rejected { .. }
+        ));
+        assert!(matches!(
+            r.session.recent_request(RecentRequest::DeleteAck {
+                id,
+                snapshot: Some(r.doc.snapshot())
+            }),
+            RecentReply::Rejected { .. }
+        ));
+        r.doc.selected = range(1, 0);
+        assert_eq!(r.prepare(RecentAction::Cycle), RecentReply::None);
+        assert!(r.engine.pending().is_empty());
+    }
+}
+
 #[test]
 fn later_typing_navigation_and_word_only_mark_preserve_suffix_and_caret() {
     let mut r = Rig::new();
@@ -331,7 +735,7 @@ fn failed_ack_discards_without_learning_or_compensating_edit() {
 fn edge_carets_selection_foreign_marks_context_and_overflow_refuse() {
     let mut r = Rig::new();
     r.word("hello");
-    for selected in [range(0, 0), range(5, 0), range(6, 0), range(1, 1)] {
+    for selected in [range(0, 0), range(6, 0), range(1, 1)] {
         r.doc.selected = selected;
         assert!(!matches!(
             r.prepare(RecentAction::Open),
@@ -359,6 +763,418 @@ fn edge_carets_selection_foreign_marks_context_and_overflow_refuse() {
     assert!(!matches!(
         r.prepare(RecentAction::Open),
         RecentReply::Edit { .. }
+    ));
+}
+
+#[test]
+fn word_end_opens_owned_korean_word_and_preserves_suffix_through_cycles() {
+    let mut r = Rig::new();
+    r.word("dkssud");
+    r.word("hello");
+    assert_eq!(r.doc.text, "안녕 hello ");
+    r.doc.selected = range(2, 0);
+
+    let proposal = r.prepare(RecentAction::Open);
+    assert!(matches!(
+        &proposal,
+        RecentReply::Edit { action: RecentEditAction::Mark, range: target, text, caret: 6, .. }
+            if *target == range(0, 2) && text == "dkssud"
+    ));
+    let id = r.doc.apply(proposal);
+    assert_eq!(r.doc.text, "dkssud hello ");
+    assert_eq!(r.doc.marked, Some(range(0, 6)));
+    assert_eq!(r.doc.selected, range(6, 0));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::Ack {
+            id: id.clone(),
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::Ack {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    assert!(r.engine.pending().is_empty());
+    assert!(r.engine.learned().is_empty());
+
+    r.edit(RecentAction::Cycle);
+    assert_eq!(r.doc.text, "안녕 hello ");
+    assert_eq!(r.doc.marked, Some(range(0, 2)));
+    assert_eq!(r.doc.selected, range(2, 0));
+    r.edit(RecentAction::Cancel);
+    assert_eq!(r.doc.text, "안녕 hello ");
+    assert_eq!(r.doc.marked, None);
+    assert_eq!(r.doc.selected, range(2, 0));
+    assert!(r.engine.pending().is_empty());
+    assert!(r.engine.learned().is_empty());
+
+    r.edit(RecentAction::Open);
+    let receipt = r.edit(RecentAction::Confirm);
+    assert_eq!(r.doc.text, "dkssud hello ");
+    assert_eq!(r.doc.selected, range(6, 0));
+    assert_eq!(r.doc.marked, None);
+    assert_eq!(r.engine.pending().get("dkssud"), Some(&Language::English));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::Ack {
+            id: receipt,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    assert!(r.engine.learned().is_empty());
+    r.edit(RecentAction::Open);
+    assert_eq!(r.doc.text, "안녕 hello ");
+    assert_eq!(r.doc.marked, Some(range(0, 2)));
+    r.edit(RecentAction::Cancel);
+    assert_eq!(r.doc.text, "dkssud hello ");
+    assert_eq!(r.doc.selected, range(6, 0));
+    assert_eq!(r.engine.pending().get("dkssud"), Some(&Language::English));
+    assert!(r.engine.learned().is_empty());
+}
+
+#[test]
+fn word_end_supports_single_letter_and_direct_commit_at_document_end() {
+    let mut r = Rig::new();
+    r.word("a");
+    r.doc.selected = range(1, 0);
+    let proposal = r.prepare(RecentAction::Open);
+    assert!(matches!(
+        &proposal,
+        RecentReply::Edit { action: RecentEditAction::Mark, range: target, text, caret: 1, .. }
+            if *target == range(0, 1) && text == "ㅁ"
+    ));
+    let id = r.doc.apply(proposal);
+    assert_eq!(r.doc.text, "ㅁ ");
+    assert_eq!(r.doc.marked, Some(range(0, 1)));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::Ack {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    r.edit(RecentAction::Cancel);
+    assert_eq!(r.doc.text, "a ");
+
+    let mut r = Rig::new();
+    for ch in "dkssud".chars() {
+        assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+    }
+    r.session.commit(&mut r.doc);
+    r.capture(CaptureStage::Word);
+    assert_eq!(r.doc.text, "안녕");
+    assert_eq!(r.doc.selected, range(2, 0));
+    let proposal = r.prepare(RecentAction::Open);
+    assert!(matches!(
+        &proposal,
+        RecentReply::Edit { action: RecentEditAction::Mark, range: target, text, caret: 6, .. }
+            if *target == range(0, 2) && text == "dkssud"
+    ));
+    let id = r.doc.apply(proposal);
+    assert_eq!(r.doc.text, "dkssud");
+    assert_eq!(r.doc.marked, Some(range(0, 6)));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::Ack {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    r.edit(RecentAction::Cancel);
+    assert_eq!(r.doc.text, "안녕");
+    assert_eq!(r.doc.selected, range(2, 0));
+}
+
+#[test]
+fn word_end_selects_the_owned_duplicate_occurrence_not_equal_text() {
+    let mut r = Rig::new();
+    let first = r.word("hello");
+    let second = r.word("hello");
+    assert_ne!(first, second);
+    r.doc.selected = range(11, 0);
+    let proposal = r.prepare(RecentAction::Open);
+    assert!(matches!(
+        &proposal,
+        RecentReply::Edit { action: RecentEditAction::Mark, range: target, text, caret: 10, .. }
+            if *target == range(6, 5) && text == "ㅗ디ㅣㅐ"
+    ));
+    let id = r.doc.apply(proposal);
+    assert_eq!(r.doc.text, "hello ㅗ디ㅣㅐ ");
+    assert_eq!(r.doc.marked, Some(range(6, 4)));
+    assert_eq!(r.doc.selected, range(10, 0));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::Ack {
+            id,
+            snapshot: Some(r.doc.snapshot()),
+        }),
+        RecentReply::Accepted
+    );
+    r.edit(RecentAction::Cancel);
+    r.doc.selected = range(5, 0);
+    r.edit(RecentAction::Open);
+    assert_eq!(r.doc.text, "ㅗ디ㅣㅐ hello ");
+    assert_eq!(r.doc.marked, Some(range(0, 4)));
+    assert_eq!(r.doc.selected, range(4, 0));
+    r.edit(RecentAction::Cancel);
+}
+
+#[test]
+fn word_end_requires_boundary_receipt_to_open_newer_word() {
+    let mut r = Rig::new();
+    r.word("hello");
+    for ch in "world".chars() {
+        assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+    }
+    assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+    r.capture(CaptureStage::Word);
+    let RecentReply::Capture {
+        id,
+        range: word,
+        boundary,
+        stage,
+        ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!("missing boundary capture")
+    };
+    assert_eq!(stage, CaptureStage::Boundary);
+    r.doc.insert_text(" ", None);
+    r.doc.selected = range(11, 0);
+    assert_eq!(r.prepare(RecentAction::Open), RecentReply::None);
+    let observation = r.doc.observe(range_with_boundary(word, &boundary, stage));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::CaptureAck {
+            id: id.clone(),
+            stage,
+            observation: Some(observation),
+        }),
+        RecentReply::Accepted
+    );
+    assert!(matches!(
+        r.prepare(RecentAction::Open),
+        RecentReply::Edit { .. }
+    ));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::CaptureAck {
+            id,
+            stage,
+            observation: None
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    // Reset the rig instead of leaving the preceding unacknowledged edit pending.
+    r = Rig::new();
+    r.word("hello");
+    r.word("world");
+    r.doc.selected = range(5, 0);
+    r.edit(RecentAction::Open);
+    assert_eq!(r.doc.text, "ㅗ디ㅣㅐ world ");
+    assert_eq!(r.doc.marked, Some(range(0, 4)));
+    assert_eq!(r.doc.selected, range(4, 0));
+    r.edit(RecentAction::Cancel);
+    assert_eq!(r.doc.text, "hello world ");
+    assert!(r.engine.pending().is_empty());
+}
+
+#[test]
+fn delayed_boundary_accepts_only_witnessed_collapsed_positions() {
+    for position in 6..=12 {
+        let mut r = Rig::new();
+        r.word("hello");
+        for ch in "world".chars() {
+            r.session.handle(Key::Letter(ch), &mut r.doc);
+        }
+        r.session.handle(Key::Printable(' '), &mut r.doc);
+        r.capture(CaptureStage::Word);
+        let RecentReply::Capture {
+            id,
+            range: word,
+            boundary,
+            stage,
+            ..
+        } = r.session.recent_request(RecentRequest::Capture)
+        else {
+            panic!()
+        };
+        r.doc.insert_text(" ", None);
+        r.doc.selected = range(position, 0);
+        let observation = r.doc.observe(range_with_boundary(word, &boundary, stage));
+        assert_eq!(
+            r.session.recent_request(RecentRequest::CaptureAck {
+                id,
+                stage,
+                observation: Some(observation),
+            }),
+            RecentReply::Accepted,
+            "position {position}"
+        );
+        if position > word.location && position <= word.location + word.length {
+            assert!(matches!(
+                r.prepare(RecentAction::Open),
+                RecentReply::Edit { .. }
+            ));
+        } else {
+            assert_eq!(r.prepare(RecentAction::Open), RecentReply::None);
+        }
+    }
+}
+
+#[test]
+fn delayed_boundary_rejects_bad_observations_without_erasing_older_entry() {
+    for case in 0..7 {
+        let mut r = Rig::new();
+        r.word("hello");
+        for ch in "world".chars() {
+            r.session.handle(Key::Letter(ch), &mut r.doc);
+        }
+        r.session.handle(Key::Printable(' '), &mut r.doc);
+        r.capture(CaptureStage::Word);
+        let RecentReply::Capture {
+            id,
+            range: word,
+            boundary,
+            stage,
+            ..
+        } = r.session.recent_request(RecentRequest::Capture)
+        else {
+            panic!()
+        };
+        r.doc.insert_text(" ", None);
+        let mut observation = r.doc.observe(range_with_boundary(word, &boundary, stage));
+        match case {
+            0 => observation.selected = range(word.location - 1, 0),
+            1 => observation.selected = range(word.location + word.length + 2, 0),
+            2 => observation.selected = range(word.location, 1),
+            3 => observation.marked = Some(range(word.location, 1)),
+            4 => observation.text = "wOrld ".into(),
+            5 => observation.text = "world!".into(),
+            6 => observation.range = range(-1, 6),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                r.session.recent_request(RecentRequest::CaptureAck {
+                    id,
+                    stage,
+                    observation: Some(observation),
+                }),
+                RecentReply::Rejected { .. }
+            ),
+            "case {case}"
+        );
+        r.doc.selected = range(5, 0);
+        assert!(
+            matches!(r.prepare(RecentAction::Open), RecentReply::Edit { .. }),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn word_and_flipped_boundary_receipts_still_require_exact_end() {
+    let mut r = Rig::new();
+    for ch in "hello".chars() {
+        r.session.handle(Key::Letter(ch), &mut r.doc);
+    }
+    r.session.handle(Key::Printable(' '), &mut r.doc);
+    let RecentReply::Capture {
+        id,
+        range: word,
+        stage,
+        ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!()
+    };
+    let mut observation = r.doc.observe(word);
+    observation.selected = range(word.location + 1, 0);
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::CaptureAck {
+            id,
+            stage,
+            observation: Some(observation),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+
+    let mut r = Rig::new();
+    r.word("hello");
+    assert!(r.session.handle(Key::Cycle, &mut r.doc));
+    let RecentReply::Capture {
+        id,
+        range: word,
+        boundary,
+        stage,
+        ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!()
+    };
+    let mut observation = r.doc.observe(range_with_boundary(word, &boundary, stage));
+    observation.selected = range(word.location + 1, 0);
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::CaptureAck {
+            id,
+            stage,
+            observation: Some(observation),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+}
+
+struct AstralWord;
+impl DecisionEngine for AstralWord {
+    fn decide(&self, _keys: &str, _context: &DecisionContext) -> Decision {
+        Decision {
+            language: Language::English,
+            confidence: 1.0,
+            output: "𐐀".into(),
+            explanation: String::new(),
+            runner_up: None,
+        }
+    }
+    fn render(&self, keys: &str, language: Language) -> String {
+        if language == Language::English {
+            "𐐀".into()
+        } else {
+            keys.into()
+        }
+    }
+}
+
+#[test]
+fn delayed_boundary_rejects_utf16_scalar_split() {
+    let mut r = Rig::with_engine(Arc::new(LearningEngine::new(Box::new(AstralWord), None)));
+    for ch in "hello".chars() {
+        r.session.handle(Key::Letter(ch), &mut r.doc);
+    }
+    r.session.handle(Key::Printable(' '), &mut r.doc);
+    r.capture(CaptureStage::Word);
+    let RecentReply::Capture {
+        id,
+        range: word,
+        boundary,
+        stage,
+        ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!()
+    };
+    assert_eq!(word.length, 2);
+    r.doc.insert_text(" ", None);
+    let mut observation = r.doc.observe(range_with_boundary(word, &boundary, stage));
+    observation.selected = range(word.location + 1, 0);
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::CaptureAck {
+            id,
+            stage,
+            observation: Some(observation),
+        }),
+        RecentReply::Rejected { .. }
     ));
 }
 

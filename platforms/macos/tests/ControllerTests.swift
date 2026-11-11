@@ -1,5 +1,6 @@
 import Cocoa
 import InputMethodKit
+import ObjectiveC.runtime
 
 private final class TestTacitController: TacitController {
     var simulatedSecureInputEnabled = false
@@ -31,6 +32,7 @@ struct ControllerTests {
             ("held_shift_normalized_orders", testHeldShiftNormalizedOrders),
             ("held_shift_known_up", testHeldShiftKnownUp),
             ("held_shift_mouse_settlement", testHeldShiftMouseSettlement),
+            ("delayed_boundary_mouse_same_word", testDelayedBoundaryMouseSameWord),
             ("held_shift_settlement_interruptions", testHeldShiftSettlementInterruptions),
             ("held_shift_orders", testHeldShiftOrders),
             ("held_shift_current_idle", testHeldShiftCurrentAndIdle),
@@ -43,6 +45,11 @@ struct ControllerTests {
             ("held_shift_event_clock", testHeldShiftEventClock),
             ("held_shift_applying_clock", testHeldShiftApplyingClock),
             ("shift_escape_read_reentrancy", testShiftEscapeReadReentrancy),
+            ("backspace_owned_space_first_gesture", testBackspaceOwnedSpaceFirstGesture),
+            ("owned_edit_recomposition", testOwnedEditRecomposition),
+            ("native_delete_negative_keys", testNativeDeleteNegativeKeys),
+            ("native_delete_unowned_spaces", testNativeDeleteUnownedSpaces),
+            ("native_delete_postflight_failures", testNativeDeletePostflightFailures),
             ("ordinary_prefixed", testPrefixedTypingSpaceAndPostCommitCorrection),
             ("ordinary_owned_echo", testOwnedMarkSkipsHostEchoAndRangeReads),
             ("ordinary_isolation", testIndependentControllerLifecycles),
@@ -50,6 +57,11 @@ struct ControllerTests {
             ("unknown_coordinates", testUnknownCoordinatesCannotAuthorizeReplacement),
             ("secure_input", testSecureInputDoesNotReadOrConsume),
             ("reconversion_boundary", test_reconversion_boundary_reopensEarlierWordWithExactNativeMark),
+            ("adjacent_zero_length_fallback", testAdjacentZeroLengthFallback),
+            ("historical_word_end_suffix", testHistoricalWordEndSuffix),
+            ("historical_word_end_direct", testHistoricalWordEndDirectCommit),
+            ("historical_word_end_single", testHistoricalWordEndSingleLetter),
+            ("historical_word_end_neighbors", testHistoricalWordEndNeighbors),
             ("historical_cancel_confirm_cycle", testHistoricalCancelConfirmAndCycle),
             ("historical_english", testEnglishHistoricalAlternative),
             ("historical_commit_flip", testSameFieldCommitAndImmediateFlipCapture),
@@ -69,6 +81,9 @@ struct ControllerTests {
             ("ordinary_same_owner_reentrancy", testOrdinarySameOwnerReentrancy),
             ("activation_same_owner_reentrancy", testActivationSameOwnerReentrancy),
             ("navigation_function_metadata", testNavigationFunctionMetadata),
+            ("navigation_metadata_blocked", testNavigationMetadataBlocked),
+            ("navigation_metadata_interruptions", testNavigationMetadataInterruptions),
+            ("navigation_metadata_clock", testNavigationMetadataClock),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
             ("empty_mark_bounds", testEmptyMarkBounds)
         ]
@@ -407,6 +422,79 @@ struct ControllerTests {
         }
     }
 
+    private static func testDelayedBoundaryMouseSameWord() {
+        let home = ProcessInfo.processInfo.environment["TACIT_TEST_HOME"]!
+        let lexicon = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/tacit/lexicon.json")
+        func evidence() -> Data? { try? Data(contentsOf: lexicon) }
+        func fixture(_ words: Int) -> (RecordingClient, TestTacitController) {
+            let client = RecordingClient(textViewText: "")
+            let controller = makeController(client)
+            controller.activateServer(client)
+            for _ in 0..<words {
+                for key in "dkssud" {
+                    precondition(press(String(key), keyCode: 0, controller: controller, client: client))
+                }
+                precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                client.typeText(" ")
+            }
+            precondition(client.documentText == String(repeating: "안녕 ", count: words))
+            return (client, controller)
+        }
+
+        // setSelection models host-side mouse relocation in a disposable NSTextView;
+        // it is not evidence of an actual mouse event or an installed input method.
+        // No key, all-up event, or settlement observes the final Space first.
+        for (words, start, location) in [(1, 0, 1), (1, 0, 2), (2, 3, 4), (2, 3, 5), (2, 0, 1)] {
+            let (client, controller) = fixture(words)
+            let original = client.documentText
+            let before = evidence()
+            client.setSelection(NSRange(location: location, length: 0))
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            let time = gestureTime; gestureTime += 5
+            _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+            for index in 0..<3 {
+                let down = time + 0.500 + Double(index)
+                _ = flags(60, sides: 0, time: down, controller, client, aggregate: true)
+                let word = index % 2 == 0 ? "dkssud" : "안녕"
+                let expected = (original as NSString).replacingCharacters(in: NSRange(location: start, length: 2), with: word)
+                precondition(client.documentText == expected, "delayed boundary must cycle only the selected word and preserve its suffix")
+                expectRange(client.nativeMarkedRange, NSRange(location: start, length: word.utf16.count), "delayed boundary exact native mark")
+                expectMark(client, at: start, text: word, "delayed boundary right DOWN")
+                expectRange(client.nativeSelection, NSRange(location: start + word.utf16.count, length: 0), "delayed boundary caret before retained Space")
+                precondition(client.setMarkedTextCallCount == marks + UInt(index) + 1 && client.insertTextCallCount == inserts)
+                precondition(evidence() == before, "opening and cycling must not learn")
+                _ = flags(60, sides: 0, time: down + 0.1, controller, client, aggregate: true)
+            }
+            _ = flags(56, sides: 0, time: time + 4, controller, client)
+            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+            precondition(client.documentText == original && RecentRange.isAbsentMark(client.nativeMarkedRange), "cancel restores the original word and suffix")
+            precondition(evidence() == before, "cancel must not learn")
+        }
+
+        for anomaly in ["changed word", "changed boundary", "foreign mark", "selection"] {
+            let (client, controller) = fixture(1)
+            switch anomaly {
+            case "changed word":
+                client.setSelection(NSRange(location: 0, length: 1)); client.typeText("나")
+                client.setSelection(NSRange(location: 1, length: 0))
+            case "changed boundary":
+                client.setSelection(NSRange(location: 2, length: 1)); client.typeText("!")
+                client.setSelection(NSRange(location: 1, length: 0))
+            case "foreign mark":
+                client.setMarkedText(NSAttributedString(string: "안녕"), selectionRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 2))
+            default:
+                client.setSelection(NSRange(location: 0, length: 1))
+            }
+            let text = client.documentText, selection = client.nativeSelection, mark = client.nativeMarkedRange
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount, before = evidence()
+            let time = gestureTime; gestureTime += 2
+            _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+            _ = flags(60, sides: 0, time: time + 0.500, controller, client, aggregate: true)
+            precondition(client.documentText == text && client.nativeSelection == selection && client.nativeMarkedRange == mark, "\(anomaly) must preserve native text, selection and mark")
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts && evidence() == before, "\(anomaly) must not edit or learn")
+        }
+    }
+
     private static func testHeldShiftSettlementInterruptions() {
         for phase in ["left", "early-right", "fired-right", "right-up"] {
             let (client, controller, start) = historicalFixture(textView: true)
@@ -527,6 +615,265 @@ struct ControllerTests {
         }
     }
 
+    private static func testBackspaceOwnedSpaceFirstGesture() {
+        for (prefix, suffix) in [("", ""), ("앞😀 ", " hello")] {
+            let client = RecordingClient(textViewText: prefix + suffix)
+            let controller = makeController(client)
+            controller.activateServer(client)
+            let start = prefix.utf16.count
+            client.setSelection(NSRange(location: start, length: 0))
+            for key in "dkssud" {
+                precondition(press(String(key), keyCode: 0, controller: controller, client: client))
+            }
+            expectMark(client, at: start, text: "안녕", "ordinary typing before Space")
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+            client.typeText(" ")
+            precondition(client.documentText == prefix + "안녕 " + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 3, length: 0), "host inserted Space")
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client), "Backspace must pass to the host")
+            // Model the host's deletion of just the preceding Space, not an IMK edit.
+            client.setSelection(NSRange(location: start + 2, length: 1))
+            client.typeText("")
+            precondition(client.documentText == prefix + "안녕" + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "host deleted only Space")
+            precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+
+            // The Backspace keydown itself established the baseline; no intervening
+            // arrow, all-up, or other priming event may precede this first gesture.
+            let t = gestureTime; gestureTime += 2
+            precondition(!flags(56, sides: 0, time: t, controller, client, aggregate: true))
+            precondition(!flags(60, sides: 0, time: t + 0.350, controller, client, aggregate: true))
+            expectMark(client, at: start, text: "dkssud", "first right DOWN after deleting Space reopens the word")
+            precondition(client.documentText == prefix + "dkssud" + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "reopened roman caret")
+            precondition(!flags(60, sides: 0, time: t + 0.400, controller, client, aggregate: true))
+            precondition(!flags(60, sides: 0, time: t + 0.450, controller, client, aggregate: true))
+            expectMark(client, at: start, text: "안녕", "fresh right DOWN cycles back")
+            precondition(client.documentText == prefix + "안녕" + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "cycled Korean caret")
+            precondition(!flags(60, sides: 0, time: t + 0.500, controller, client, aggregate: true))
+            precondition(!flags(56, sides: 0, time: t + 0.550, controller, client))
+        }
+    }
+
+    private static func testOwnedEditRecomposition() {
+        // The first case is deliberately the minimal two-space regression: both
+        // deletes are host edits and the first gesture follows immediately.
+        for (prefix, suffix, separators, earlierWord) in [
+            ("", "", "  ", false),
+            ("앞😀 ", " 뒤😀", "  ", false),
+            ("앞😀 ", " 뒤😀", " \n ", false),
+            ("앞😀 ", " 뒤😀", " \n", true)
+        ] {
+            let client = RecordingClient(textViewText: prefix + suffix)
+            let controller = makeController(client)
+            controller.activateServer(client)
+            let start = prefix.utf16.count
+            client.setSelection(NSRange(location: start, length: 0))
+            for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            expectMark(client, at: start, text: "안녕", "owned word before separators")
+            for separator in separators {
+                if separator == " " {
+                    precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                    client.typeText(" ")
+                } else {
+                    precondition(!press("\r", keyCode: 36, controller: controller, client: client), "idle Enter belongs to the host")
+                    client.typeText("\n")
+                }
+            }
+            if earlierWord {
+                precondition(!press(".", keyCode: 47, controller: controller, client: client))
+                client.typeText(".")
+                for key in "hello" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+                precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+                client.typeText(" ")
+                client.setSelection(NSRange(location: start + 2 + separators.utf16.count, length: 0))
+            }
+            let later = earlierWord ? ".hello " : ""
+            precondition(client.documentText == prefix + "안녕" + separators + later + suffix)
+            for _ in separators {
+                precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client), "Backspace belongs to the host")
+                hostBackspace(client)
+            }
+            precondition(client.documentText == prefix + "안녕" + later + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "host removed all separators")
+            precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+            heldShift(controller, client)
+            expectRange(client.nativeMarkedRange, NSRange(location: start, length: 6), "recomposition exact native mark")
+            expectMark(client, at: start, text: "dkssud", "first gesture after host deletes reopens owned word")
+            precondition(client.documentText == prefix + "dkssud" + later + suffix)
+            expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "recomposition caret")
+        }
+
+        // Determine the surviving prefix from actual composition renderings, not
+        // from UTF-16 length or a presumed one-key-per-character mapping.
+        var matchingPrefixes: [String] = []
+        for count in 1..<"dkssud".count {
+            let keys = String("dkssud".prefix(count))
+            let client = RecordingClient(textViewText: "")
+            let controller = makeController(client)
+            controller.activateServer(client)
+            for key in keys { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            let first = client.documentText
+            heldShift(controller, client)
+            if first == "안" || client.documentText == "안" { matchingPrefixes.append(keys) }
+        }
+        precondition(matchingPrefixes == ["dks"], "the visible remainder must have exactly one original key prefix: \(matchingPrefixes)")
+        let prefix = "앞😀 ", suffix = " 뒤😀"
+        let client = RecordingClient(textViewText: prefix + suffix)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        let start = prefix.utf16.count
+        client.setSelection(NSRange(location: start, length: 0))
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        precondition(press("\r", keyCode: 36, controller: controller, client: client), "Enter confirms the composition without a host newline")
+        precondition(client.documentText == prefix + "안녕" + suffix)
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        hostBackspace(client)
+        precondition(client.documentText == prefix + "안" + suffix)
+        expectRange(client.nativeSelection, NSRange(location: start + 1, length: 0), "host removed the final Korean character")
+        heldShift(controller, client)
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 3), "surviving prefix exact native mark")
+        expectMark(client, at: start, text: "dks", "first gesture reopens the unique rendered prefix")
+        precondition(client.documentText == prefix + "dks" + suffix)
+        expectRange(client.nativeSelection, NSRange(location: start + 3, length: 0), "surviving prefix caret")
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client), "cancel restores the edited word")
+        precondition(client.documentText == prefix + "안" + suffix && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 1, length: 0), "cancel restores edited-word caret")
+        heldShift(controller, client)
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 3), "retry exact native mark")
+        expectMark(client, at: start, text: "dks", "cancelled edited word can be reopened")
+        precondition(client.documentText == prefix + "dks" + suffix)
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.documentText == prefix + "안" + suffix && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        hostBackspace(client)
+        precondition(client.documentText == prefix + suffix)
+        expectDeleteGestureDoesNotEdit(client, controller, "deleting the remaining word leaves no target")
+    }
+
+    // The host receives the original key; these helpers model its actual selected
+    // range and replacement, rather than asking the input method to delete text.
+    private static func nativeDeleteFixture(_ boundary: Bool = true) -> (RecordingClient, TestTacitController, Int) {
+        let prefix = "앞😀 ", suffix = " hello"
+        let client = RecordingClient(textViewText: prefix + suffix)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        let start = prefix.utf16.count
+        client.setSelection(NSRange(location: start, length: 0))
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        if boundary {
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+            client.typeText(" ")
+        } else {
+            precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        }
+        return (client, controller, start)
+    }
+
+    private static func hostBackspace(_ client: RecordingClient) {
+        let selection = client.nativeSelection
+        if selection.length == 0 {
+            precondition(selection.location > 0)
+            client.setSelection(NSRange(location: selection.location - 1, length: 1))
+        }
+        client.typeText("")
+    }
+
+    private static func expectDeleteGestureDoesNotEdit(_ client: RecordingClient, _ controller: TestTacitController, _ reason: String) {
+        let text = client.documentText, selection = client.nativeSelection, mark = client.nativeMarkedRange
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        heldShift(controller, client)
+        // Modifier shortcuts and interrupted reads can block the first gesture's
+        // baseline. Rearm using a real all-up flags event, then try again so the
+        // assertion also checks that stale history was invalidated.
+        let time = gestureTime; gestureTime += 1
+        precondition(!flags(56, sides: 0, time: time, controller, client))
+        heldShift(controller, client)
+        precondition(client.documentText == text && client.nativeSelection == selection && client.nativeMarkedRange == mark, "\(reason): gesture must preserve native state")
+        precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "\(reason): gesture must not issue an edit")
+    }
+
+    private static func testNativeDeleteNegativeKeys() {
+        do {
+            let (client, controller, start) = nativeDeleteFixture(false)
+            expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "Enter leaves caret after word")
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            client.typeText("나")
+            precondition(client.documentText == "앞😀 안나 hello")
+            expectDeleteGestureDoesNotEdit(client, controller, "changed word after host Backspace")
+        }
+        do {
+            let (client, controller, start) = nativeDeleteFixture()
+            client.setSelection(NSRange(location: start + 2, length: 1))
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            precondition(client.documentText == "앞😀 안녕 hello")
+            expectDeleteGestureDoesNotEdit(client, controller, "selected delimiter deletion")
+        }
+        let shortcuts: [(String, UInt16, NSEvent.ModifierFlags)] = [
+            ("forward delete", 117, []), ("Fn backspace", 51, .function),
+            ("Option backspace", 51, .option), ("Command backspace", 51, .command)
+        ]
+        for (name, code, modifiers) in shortcuts {
+            let (client, controller, start) = nativeDeleteFixture()
+            precondition(!press("\u{7f}", keyCode: code, controller: controller, client: client, modifiers: modifiers), name)
+            // Model the host effect explicitly, including the forward-delete direction.
+            if code == 117 { client.setSelection(NSRange(location: start + 3, length: 1)); client.typeText("") }
+            else if modifiers == .function { client.setSelection(NSRange(location: start + 3, length: 1)); client.typeText("") }
+            else { client.setSelection(NSRange(location: start, length: 3)); client.typeText("") }
+            expectDeleteGestureDoesNotEdit(client, controller, name)
+        }
+    }
+
+    private static func testNativeDeleteUnownedSpaces() {
+        let (client, controller, _) = nativeDeleteFixture()
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        client.typeText(" ")
+        precondition(client.documentText == "앞😀 안녕   hello")
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        hostBackspace(client)
+        precondition(client.documentText == "앞😀 안녕  hello")
+        expectDeleteGestureDoesNotEdit(client, controller, "one separator remains after host deletion")
+    }
+
+    private static func testNativeDeletePostflightFailures() {
+        for failure in ["changed text", "foreign mark", "read reentrancy", "secure", "focus"] {
+            let (client, controller, start) = nativeDeleteFixture()
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            precondition(client.documentText == "앞😀 안녕 hello")
+            let other = RecordingClient(textViewText: "other")
+            var fired = false
+            switch failure {
+            case "changed text":
+                client.setSelection(NSRange(location: start, length: 1)); client.typeText("나")
+                client.setSelection(NSRange(location: start + 2, length: 0))
+            case "foreign mark":
+                client.setMarkedText(NSAttributedString(string: "안녕"), selectionRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: start, length: 2))
+                expectRange(client.nativeMarkedRange, NSRange(location: start, length: 2), "foreign mark is real")
+            default:
+                client.setReadCallback {
+                    fired = true
+                    switch failure {
+                    case "read reentrancy":
+                        let time = gestureTime; gestureTime += 1
+                        precondition(!flags(60, sides: 0, time: time, controller, client, aggregate: true))
+                    case "secure": controller.simulatedSecureInputEnabled = true
+                    default: controller.activateServer(other)
+                    }
+                }
+            }
+            expectDeleteGestureDoesNotEdit(client, controller, "postflight \(failure)")
+            if failure != "changed text" && failure != "foreign mark" { precondition(fired, "postflight callback must run: \(failure)") }
+            client.setReadCallback(nil)
+            controller.simulatedSecureInputEnabled = false
+            if failure == "secure" { expectDeleteGestureDoesNotEdit(client, controller, "secure input cleared") }
+            precondition(other.documentText == "other" && other.setMarkedTextCallCount == 0 && other.insertTextCallCount == 0)
+        }
+    }
+
     private static func testHeldShiftCurrentAndIdle() {
         let client = RecordingClient(textViewText: "앞😀 ")
         let controller = makeController(client)
@@ -542,8 +889,9 @@ struct ControllerTests {
         let enterInserts = client.insertTextCallCount, enterMarks = client.setMarkedTextCallCount
         expectRange(client.nativeSelection, NSRange(location: 10, length: 0), "Enter-confirmed word ends at exact UTF16 caret")
         heldShift(controller, client)
-        precondition(client.documentText == "앞😀 dkssud" && RecentRange.isAbsentMark(client.nativeMarkedRange) && client.insertTextCallCount == enterInserts && client.setMarkedTextCallCount == enterMarks, "Enter closes the existing adjacent flip window; an end caret is not a historical target")
-        expectRange(client.nativeSelection, NSRange(location: 10, length: 0), "Enter end-caret no-target gesture preserves exact caret")
+        expectMark(client, at: 4, text: "안녕", "Enter closes adjacent flip but the acknowledged word end remains a historical target")
+        precondition(client.documentText == "앞😀 안녕" && client.insertTextCallCount == enterInserts && client.setMarkedTextCallCount == enterMarks + 1)
+        expectRange(client.nativeSelection, NSRange(location: 6, length: 0), "Enter end-caret historical gesture preserves exact resulting caret")
         let empty = RecordingClient(textViewText: "preexisting text")
         let idle = makeController(empty)
         idle.activateServer(empty)
@@ -1115,6 +1463,127 @@ struct ControllerTests {
         precondition(client.nativeMarkedRange.location == "secure field".utf16.count, "non-secure handling must create a native mark at the caret")
     }
 
+    private static func testAdjacentZeroLengthFallback() {
+        // Override only the public length getter; all other RecordingClient behavior,
+        // including exact document reads and native coordinates, remains unchanged.
+        let base: AnyClass = object_getClass(RecordingClient(text: ""))!
+        let zeroLengthClass: AnyClass = objc_allocateClassPair(base, "ZeroLengthRecordingClient", 0)!
+        let lengthSelector = #selector(RecordingClient.length)
+        let originalLength = unsafeBitCast(method_getImplementation(class_getInstanceMethod(base, lengthSelector)!), to: (@convention(c) (AnyObject, Selector) -> Int).self)
+        let zeroLength: @convention(block) (AnyObject) -> Int = { client in
+            _ = originalLength(client, lengthSelector) // Preserve read callbacks and counters.
+            return 0
+        }
+        precondition(class_addMethod(zeroLengthClass, #selector(RecordingClient.length), imp_implementationWithBlock(zeroLength), "q@:"))
+        objc_registerClassPair(zeroLengthClass)
+
+        let home = ProcessInfo.processInfo.environment["TACIT_TEST_HOME"]!
+        let lexicon = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/tacit/lexicon.json")
+        func evidence() -> NSDictionary? {
+            guard FileManager.default.fileExists(atPath: lexicon.path) else { return nil }
+            return try! JSONSerialization.jsonObject(with: Data(contentsOf: lexicon)) as? NSDictionary
+        }
+        func fixture() -> (RecordingClient, TestTacitController) {
+            if FileManager.default.fileExists(atPath: lexicon.path) { try! FileManager.default.removeItem(at: lexicon) }
+            let client = RecordingClient(text: "")
+            client.setConformingRangeReadEchoes(true)
+            let controller = makeController(client)
+            controller.activateServer(client)
+            for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+            client.typeText(" ")
+            precondition(client.documentText == "안녕 ")
+            expectRange(client.nativeSelection, NSRange(location: 3, length: 0), "host inserts the boundary at the real caret")
+            object_setClass(client, zeroLengthClass)
+            precondition(client.length() == 0 && client.supportsProperty(UInt32(kTSMDocumentSupportDocumentAccessPropertyTag)))
+            var actual = NSRange(location: NSNotFound, length: 0)
+            precondition(client.string(from: NSRange(location: 0, length: 3), actualRange: &actual) == "안녕 " && actual == NSRange(location: 0, length: 3))
+            return (client, controller)
+        }
+
+        do {
+            let (client, controller) = fixture()
+            let before = evidence()
+            for (index, text) in ["dkssud ", "안녕 ", "dkssud "].enumerated() {
+                precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client), "plain Esc \(index) must cycle the adjacent commit before any Backspace")
+                precondition(client.documentText == text, "adjacent cycle must retain the host delimiter")
+                expectRange(client.nativeSelection, NSRange(location: text.utf16.count, length: 0), "adjacent cycle caret follows the delimiter")
+                precondition(RecentRange.isAbsentMark(client.nativeMarkedRange), "adjacent cycle inserts rather than opening a historical mark")
+                precondition(evidence() == before, "intermediate cycles must not learn")
+            }
+            controller.commitComposition(client)
+            let settled = evidence()
+            precondition((settled?["once"] as? [String: String])?["dkssud"] == "english", "settlement learns the final correction once")
+            precondition((settled?["learned"] as? [String: String])?["dkssud"] == nil, "repeated cycles cannot promote a single correction")
+            controller.commitComposition(client)
+            precondition(evidence() == settled, "repeated settlement must not duplicate learning")
+        }
+
+        // Seven boundary-receipt reads precede the idle historical snapshot's
+        // access, length, selection and raw mark getters, respectively.
+        for read in 8...11 {
+            for interruption in ["nested key", "secure", "owner"] {
+                let (client, controller) = fixture()
+                let other = RecordingClient(text: "other")
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                var fired = false
+                onRead(client, number: read) {
+                    fired = true
+                    switch interruption {
+                    case "nested key":
+                        precondition(press("g", keyCode: 0, controller: controller, client: client))
+                    case "secure": controller.simulatedSecureInputEnabled = true
+                    default: controller.activateServer(other)
+                    }
+                    client.setReadCallback { preconditionFailure("superseded snapshot must stop reading") }
+                }
+                _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
+                client.setReadCallback(nil)
+                precondition(fired, "exercise \(interruption) at snapshot getter \(read)")
+                if interruption == "nested key" {
+                    expectMark(client, at: 3, text: "ㅎ", "nested composition survives the superseded Esc")
+                    precondition(client.documentText == "안녕 ㅎ" && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+                } else {
+                    precondition(client.documentText == "안녕 " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts, "\(interruption) must not dispatch stale Esc")
+                    precondition(other.documentText == "other" && other.setMarkedTextCallCount == 0 && other.insertTextCallCount == 0)
+                }
+                controller.simulatedSecureInputEnabled = false
+            }
+        }
+
+        do {
+            let data = ProcessInfo.processInfo.environment["TACIT_HOME"]!
+            let policy = URL(fileURLWithPath: data).appendingPathComponent("apps.json")
+            precondition(!FileManager.default.fileExists(atPath: policy.path))
+            try! Data("{\"client\":{\"escapeToApp\":true}}".utf8).write(to: policy)
+            defer { try! FileManager.default.removeItem(at: policy) }
+            let (client, controller) = fixture()
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount, before = evidence()
+            precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client), "escapeToApp must pass plain Esc to the host")
+            precondition(client.documentText == "안녕 " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts && evidence() == before, "escapeToApp must not edit or learn")
+            expectRange(client.nativeSelection, NSRange(location: 3, length: 0), "escapeToApp preserves caret")
+        }
+
+        for anomaly in ["interior", "foreign mark", "changed word"] {
+            let (client, controller) = fixture()
+            switch anomaly {
+            case "interior":
+                client.setSelection(NSRange(location: 1, length: 0))
+            case "foreign mark":
+                client.setMarkedText(NSAttributedString(string: "안녕"), selectionRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 0, length: 2))
+            default:
+                client.setSelection(NSRange(location: 0, length: 1))
+                client.typeText("나")
+                client.setSelection(NSRange(location: 3, length: 0))
+            }
+            let text = client.documentText, selection = client.nativeSelection, mark = client.nativeMarkedRange
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount, before = evidence()
+            _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
+            precondition(client.documentText == text && client.nativeSelection == selection && client.nativeMarkedRange == mark, "\(anomaly) must not be reopened or replaced")
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts && evidence() == before, "\(anomaly) must not edit or learn")
+        }
+    }
+
     private static func test_reconversion_boundary_reopensEarlierWordWithExactNativeMark() {
         let prefix = "앞😀 "
         let client = RecordingClient(text: prefix)
@@ -1174,6 +1643,138 @@ struct ControllerTests {
         expectMark(client, at: start, text: "dkssud", "historical open must really mark the word")
         expectRange(client.selectedRange(), NSRange(location: start + 6, length: 0), "open caret before delimiter")
         precondition(client.documentText == "앞😀 dkssud hello ")
+    }
+
+    // These exercise the actual controller/FFI against the recording client; they do
+    // not assert that every real host supplies the same document-access behavior.
+    private static func testHistoricalWordEndSuffix() {
+        let (client, controller, start) = historicalFixture(textView: true)
+        // The host moves after a real navigation key. Metadata must preserve the
+        // already observed idle baseline; there is no synthetic flagsChanged prime.
+        precondition(!press("", keyCode: 123, controller: controller, client: client,
+                            modifiers: [.function, .numericPad]))
+        client.setSelection(NSRange(location: start + 2, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        let time = gestureTime; gestureTime += 2
+        client.resetReadCounts()
+        precondition(!flags(56, sides: 0, time: time, controller, client, aggregate: true))
+        expectNoGestureReads(client, "left DOWN after metadata navigation must not dispatch")
+        precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+        precondition(!flags(60, sides: 0, time: time + 0.300, controller, client, aggregate: true))
+        expectMark(client, at: start, text: "dkssud", "first right DOWN opens earlier word at its end")
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 6), "word-end mark")
+        expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "word-end caret")
+        precondition(client.documentText == "앞😀 dkssud hello " && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+        precondition(!flags(60, sides: 0, time: time + 0.350, controller, client, aggregate: true))
+        precondition(!flags(60, sides: 0, time: time + 0.400, controller, client, aggregate: true))
+        expectMark(client, at: start, text: "안녕", "same left hold cycles the exact word")
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 2), "cycled mark")
+        expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "cycled caret")
+        precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks + 2 && client.insertTextCallCount == inserts)
+        precondition(!flags(60, sides: 0, time: time + 0.450, controller, client, aggregate: true))
+        precondition(!flags(56, sides: 0, time: time + 0.500, controller, client))
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 안녕 hello " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "cancel returns to word end")
+        precondition(client.setMarkedTextCallCount == marks + 2 && client.insertTextCallCount == inserts + 1)
+        // No caret reset or hidden modifier prime after cancellation.
+        heldShift(controller, client)
+        expectMark(client, at: start, text: "dkssud", "retry from cancelled word end")
+        precondition(client.documentText == "앞😀 dkssud hello " && client.setMarkedTextCallCount == marks + 3 && client.insertTextCallCount == inserts + 1)
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 dkssud hello " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "Enter confirms before suffix")
+        precondition(client.setMarkedTextCallCount == marks + 3 && client.insertTextCallCount == inserts + 2)
+        heldShift(controller, client)
+        expectMark(client, at: start, text: "안녕", "retry after Enter at new word end")
+        precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks + 4 && client.insertTextCallCount == inserts + 2)
+        controller.commitComposition(client)
+        precondition(client.documentText == "앞😀 안녕 hello " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "direct confirmation preserves suffix")
+        precondition(client.setMarkedTextCallCount == marks + 4 && client.insertTextCallCount == inserts + 3)
+    }
+
+    private static func testHistoricalWordEndDirectCommit() {
+        let client = RecordingClient(textViewText: "앞😀 ")
+        client.setConformingRangeReadEchoes(true)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        controller.commitComposition(client)
+        let start = "앞😀 ".utf16.count
+        precondition(client.documentText == "앞😀 안녕" && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "real direct commit ends at document end")
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        heldShift(controller, client)
+        expectMark(client, at: start, text: "dkssud", "direct commit is ready at true document end")
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 6), "document-end mark")
+        expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "document-end caret")
+        precondition(client.documentText == "앞😀 dkssud" && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 안녕" && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 2, length: 0), "document-end cancel caret")
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts + 1)
+        heldShift(controller, client)
+        expectMark(client, at: start, text: "dkssud", "document-end retry without priming")
+        precondition(client.setMarkedTextCallCount == marks + 2 && client.insertTextCallCount == inserts + 1)
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 dkssud" && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "Space confirms before host insertion")
+        precondition(client.setMarkedTextCallCount == marks + 2 && client.insertTextCallCount == inserts + 2)
+        client.typeText(" ")
+        precondition(client.documentText == "앞😀 dkssud ")
+    }
+
+    private static func testHistoricalWordEndSingleLetter() {
+        let client = RecordingClient(textViewText: "앞😀 ")
+        client.setConformingRangeReadEchoes(true)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        precondition(press("a", keyCode: 0, controller: controller, client: client))
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        client.typeText(" ")
+        // The actual navigation event acknowledges the host-inserted boundary.
+        precondition(!press("", keyCode: 123, controller: controller, client: client, modifiers: .function))
+        let start = "앞😀 ".utf16.count
+        precondition(client.documentText == "앞😀 a ")
+        client.setSelection(NSRange(location: start + 1, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        heldShift(controller, client)
+        expectMark(client, at: start, text: "ㅁ", "single-letter word has an eligible end")
+        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 1), "single-letter mark")
+        expectRange(client.nativeSelection, NSRange(location: start + 1, length: 0), "single-letter end caret")
+        precondition(client.documentText == "앞😀 ㅁ " && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+        precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+        precondition(client.documentText == "앞😀 a " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: start + 1, length: 0), "single-letter cancel caret")
+        precondition(client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts + 1)
+    }
+
+    private static func testHistoricalWordEndNeighbors() {
+        // Selection and word start remain excluded, independently of the end case.
+        for selection in [NSRange(location: 4, length: 1), NSRange(location: 4, length: 0)] {
+            let (client, controller, _) = historicalFixture(textView: true)
+            client.setSelection(selection)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            heldShift(controller, client)
+            precondition(client.documentText == "앞😀 안녕 hello " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+            expectRange(client.nativeSelection, selection, "selection/start must not open history")
+            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+        }
+        // At the latest word's post-delimiter caret the pre-existing adjacent
+        // cycle remains distinct from historical word-end reopening.
+        let client = RecordingClient(textViewText: "앞😀 ")
+        client.setConformingRangeReadEchoes(true)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        for key in "dkssud" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        client.typeText(" ")
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        heldShift(controller, client)
+        precondition(client.documentText == "앞😀 dkssud " && RecentRange.isAbsentMark(client.nativeMarkedRange))
+        expectRange(client.nativeSelection, NSRange(location: client.documentText.utf16.count, length: 0), "adjacent cycle keeps post-delimiter caret")
+        precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts + 1)
     }
 
     private static func testHistoricalCancelConfirmAndCycle() {
@@ -1689,17 +2290,34 @@ struct ControllerTests {
 
     private static func testNavigationFunctionMetadata() {
         for code: UInt16 in [123, 124, 125, 126, 115, 119, 116, 121] {
-            for cycle in [false, true] {
-                let (client, controller, start) = historicalFixture(textView: true)
-                precondition(!press("", keyCode: code, controller: controller, client: client, modifiers: [.function, .numericPad]))
-                // The host, not the controller, moves the caret after the passed key.
-                client.setSelection(NSRange(location: start + 1, length: 0))
-                _ = flags(63, sides: 0, time: gestureTime, controller, client); gestureTime += 1
-                if cycle { heldShift(controller, client) }
-                else { precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client)) }
-                expectMark(client, at: start, text: "dkssud", "Function/NumericPad navigation retains owned history")
-                expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "metadata navigation exact caret")
-                precondition(client.documentText == "앞😀 dkssud hello ")
+            for metadata: NSEvent.ModifierFlags in [.numericPad, .function, [.function, .numericPad], []] {
+                let repetitions = (123...126).contains(Int(code)) ? [1, 3] : [1]
+                for count in repetitions {
+                    for cycle in [false, true] {
+                        let (client, controller, start) = historicalFixture(textView: true)
+                        for index in 0..<count {
+                            precondition(!press("", keyCode: code, controller: controller, client: client, modifiers: metadata, repeating: index > 0))
+                        }
+                        // The host moves the caret; no key or manufactured all-up
+                        // may repair readiness between tested navigation and left DOWN.
+                        client.setSelection(NSRange(location: start + 1, length: 0))
+                        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                        if cycle {
+                            let time = gestureTime; gestureTime += 2
+                            client.resetReadCounts()
+                            precondition(!flags(56, sides: 0, time: time, controller, client, aggregate: true))
+                            expectNoGestureReads(client, "navigation must preserve idle, not dispatch on left DOWN")
+                            precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+                            precondition(!flags(60, sides: 0, time: time + 0.300, controller, client, aggregate: true))
+                        } else {
+                            precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client))
+                        }
+                        expectMark(client, at: start, text: "dkssud", "first right DOWN after navigation \(code)/\(metadata.rawValue)/\(count) retains owned history")
+                        expectRange(client.nativeMarkedRange, NSRange(location: start, length: 6), "navigation opens only the word")
+                        expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "metadata navigation exact caret")
+                        precondition(client.documentText == "앞😀 dkssud hello " && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+                    }
+                }
             }
         }
         for shortcut: NSEvent.ModifierFlags in [.command, .control, .option] {
@@ -1718,6 +2336,132 @@ struct ControllerTests {
         _ = flags(63, sides: 0, time: gestureTime, controller, client); gestureTime += 1
         heldShift(controller, client)
         precondition(client.setMarkedTextCallCount == marks && client.documentText == "앞😀 안녕 hello ", "Fn+letter is not navigation")
+    }
+
+    private static func testNavigationMetadataBlocked() {
+        for metadata: NSEvent.ModifierFlags in [.numericPad, .function, [.function, .numericPad]] {
+            // No ordinary key or all-up has ever established idle for this controller.
+            let fresh = RecordingClient(textViewText: "preexisting text")
+            let initial = makeController(fresh)
+            initial.activateServer(fresh)
+            precondition(!press("", keyCode: 123, controller: initial, client: fresh, modifiers: metadata))
+            fresh.resetReadCounts()
+            heldShift(initial, fresh)
+            expectNoGestureReads(fresh, "metadata navigation cannot rearm initial blocked state")
+            precondition(fresh.documentText == "preexisting text" && fresh.setMarkedTextCallCount == 0 && fresh.insertTextCallCount == 0)
+
+            let (client, controller, start) = historicalFixture(textView: true)
+            let time = gestureTime; gestureTime += 10
+            // An actual Fn flagsChanged press is not navigation metadata.
+            precondition(!flags(63, sides: 0, time: time, controller, client, extra: .function))
+            precondition(!press("", keyCode: 123, controller: controller, client: client, modifiers: metadata, timestamp: time + 0.1))
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            client.resetReadCounts()
+            _ = flags(56, sides: 0, time: time + 1, controller, client, aggregate: true)
+            _ = flags(60, sides: 0, time: time + 1.3, controller, client, aggregate: true)
+            _ = flags(60, sides: 0, time: time + 1.4, controller, client, aggregate: true)
+            _ = flags(60, sides: 0, time: time + 2, controller, client, aggregate: true)
+            expectNoGestureReads(client, "metadata navigation cannot revive an actual Fn-interrupted lifetime")
+            precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+            _ = flags(56, sides: 0, time: time + 3, controller, client)
+            heldShift(controller, client, time: time + 4)
+            expectMark(client, at: start, text: "dkssud", "real all-up and fresh hold recover after Fn interruption")
+        }
+        for modifier: NSEvent.ModifierFlags in [.shift, .control, .option, .command, .capsLock, .help] {
+            for metadata: NSEvent.ModifierFlags in [.numericPad, .function, [.function, .numericPad]] {
+                let (client, controller, _) = historicalFixture(textView: true)
+                let time = gestureTime; gestureTime += 3
+                let code: UInt16 = modifier == .shift ? 56 : modifier == .control ? 59 : modifier == .option ? 58 : modifier == .command ? 55 : modifier == .capsLock ? 57 : 114
+                _ = flags(code, sides: 0, time: time, controller, client, extra: modifier)
+                precondition(!press("", keyCode: 123, controller: controller, client: client, modifiers: metadata.union(modifier), timestamp: time + 0.1))
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                client.resetReadCounts()
+                heldShift(controller, client, time: time + 1)
+                expectNoGestureReads(client, "actual modifier navigation is not an idle-preserving metadata event")
+                precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+            }
+        }
+        do {
+            let (client, controller, _) = historicalFixture(textView: true)
+            precondition(!press("g", keyCode: 5, controller: controller, client: client, modifiers: .function))
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            client.resetReadCounts()
+            heldShift(controller, client)
+            expectNoGestureReads(client, "Fn+letter cannot preserve idle even if history also refuses it")
+            precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+        }
+        // Ordinary flags-empty keyDown still establishes idle from blocked state.
+        let (client, controller, start) = historicalFixture(textView: true)
+        let time = gestureTime; gestureTime += 3
+        _ = flags(63, sides: 0, time: time, controller, client, extra: .function)
+        precondition(!press("", keyCode: 123, controller: controller, client: client, timestamp: time + 0.1))
+        heldShift(controller, client, time: time + 1)
+        expectMark(client, at: start, text: "dkssud", "plain navigation keeps ordinary keyDown rearming semantics")
+    }
+
+    private static func testNavigationMetadataInterruptions() {
+        for phase in ["left", "early-right", "fired-right", "right-up"] {
+            for metadata: NSEvent.ModifierFlags in [.numericPad, .function, [.function, .numericPad]] {
+                let (client, controller, start) = historicalFixture(textView: true)
+                let time = gestureTime; gestureTime += 5
+                _ = flags(56, sides: 0, time: time, controller, client, aggregate: true)
+                if phase != "left" {
+                    _ = flags(60, sides: 0, time: time + (phase == "early-right" ? 0.05 : 0.35), controller, client, aggregate: true)
+                }
+                if phase == "fired-right" || phase == "right-up" {
+                    expectMark(client, at: start, text: "dkssud", "interruption fixture must first fire")
+                }
+                if phase == "right-up" {
+                    _ = flags(60, sides: 0, time: time + 0.4, controller, client, aggregate: true)
+                }
+                precondition(!press("", keyCode: 123, controller: controller, client: client, modifiers: metadata, timestamp: time + 0.5))
+                // Navigation can settle an already-open historical mark. Snapshot
+                // after that legitimate edit, then forbid any same-left recovery.
+                let original = client.documentText
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                client.resetReadCounts()
+                _ = flags(60, sides: 0, time: time + 1, controller, client, aggregate: true)
+                _ = flags(60, sides: 0, time: time + 1.1, controller, client, aggregate: true)
+                _ = flags(60, sides: 0, time: time + 2, controller, client, aggregate: true)
+                expectNoGestureReads(client, "metadata navigation interrupts active \(phase), even long after threshold")
+                precondition(client.documentText == original && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+            }
+        }
+    }
+
+    private static func testNavigationMetadataClock() {
+        for metadata: NSEvent.ModifierFlags in [.numericPad, .function, [.function, .numericPad]] {
+            for invalid in ["negative", "replayed", "older", "nan", "infinite", "negative-infinite"] {
+                let (client, controller, start) = historicalFixture(textView: true)
+                let time = gestureTime; gestureTime += 10
+                _ = flags(60, sides: 0, time: time, controller, client)
+                let timestamp: TimeInterval
+                switch invalid {
+                case "negative": timestamp = -1
+                case "replayed": timestamp = time
+                case "older": timestamp = time - 1
+                case "nan": timestamp = .nan
+                case "infinite": timestamp = .infinity
+                default: timestamp = -.infinity
+                }
+                precondition(!press("", keyCode: 123, controller: controller, client: client, modifiers: metadata, timestamp: timestamp))
+                // Even later valid metadata cannot repair the lost idle evidence.
+                precondition(!press("", keyCode: 124, controller: controller, client: client, modifiers: metadata, timestamp: time + 0.1))
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                client.resetReadCounts()
+                _ = flags(56, sides: 0, time: time + 1, controller, client, aggregate: true)
+                _ = flags(60, sides: 0, time: time + 1.3, controller, client, aggregate: true)
+                _ = flags(60, sides: 0, time: time + 1.4, controller, client, aggregate: true)
+                _ = flags(60, sides: 0, time: time + 2, controller, client, aggregate: true)
+                expectNoGestureReads(client, "\(invalid) navigation timestamp must block, not preserve or recreate idle")
+                precondition(client.documentText == "앞😀 안녕 hello " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts)
+                _ = flags(56, sides: 0, time: time + 3, controller, client)
+                heldShift(controller, client, time: time + 4)
+                expectMark(client, at: start, text: "dkssud", "fresh real all-up recovers after \(invalid) navigation")
+                expectRange(client.nativeSelection, NSRange(location: start + 6, length: 0), "clock recovery exact caret")
+                precondition(client.documentText == "앞😀 dkssud hello " && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
+            }
+        }
     }
 
     private static func testActivationSameOwnerReentrancy() {
@@ -1977,7 +2721,7 @@ struct ControllerTests {
         return controller
     }
 
-    private static func press(_ characters: String, keyCode: UInt16, controller: TestTacitController, client: RecordingClient, modifiers: NSEvent.ModifierFlags = [], timestamp suppliedTimestamp: TimeInterval? = nil) -> Bool {
+    private static func press(_ characters: String, keyCode: UInt16, controller: TestTacitController, client: RecordingClient, modifiers: NSEvent.ModifierFlags = [], timestamp suppliedTimestamp: TimeInterval? = nil, repeating: Bool = false) -> Bool {
         let timestamp = suppliedTimestamp ?? gestureTime
         if suppliedTimestamp == nil { gestureTime += 0.001 }
         guard let event = NSEvent.keyEvent(
@@ -1989,11 +2733,13 @@ struct ControllerTests {
             context: nil,
             characters: characters,
             charactersIgnoringModifiers: characters,
-            isARepeat: false,
+            isARepeat: repeating,
             keyCode: keyCode
         ) else {
             preconditionFailure("Failed to construct synthetic key event for \(String(reflecting: characters))")
         }
+        precondition(event.timestamp == timestamp || (event.timestamp.isNaN && timestamp.isNaN))
+        precondition(event.modifierFlags == modifiers && event.isARepeat == repeating, "fixture must preserve native key metadata")
         return controller.handle(event, client: client)
     }
 

@@ -742,6 +742,255 @@ mod tests {
     }
 
     #[test]
+    fn native_delete_space_receipt_through_json_exports() {
+        for wrong in [false, true] {
+            let fixture = Fixture::new();
+            enable_recent(fixture.handle);
+            let mut editor = Editor::new("앞😀 ", 0);
+            editor.type_captured(fixture.handle, "dkssud ");
+            editor.settle_capture(fixture.handle);
+            let (before, origin) = editor.before_window();
+            let result = call_at(fixture.handle, 2, '\0', Some(&before), origin);
+            assert!(!editor.apply(&result));
+            let ready = wire(
+                fixture.handle,
+                &format!(
+                    "{{\"type\":\"delete_prepare\",\"snapshot\":{}}}",
+                    editor.snapshot()
+                ),
+            );
+            assert_status(&ready, "delete_ready");
+            editor.native_key(2, '\0');
+            let snapshot = if wrong {
+                "null".into()
+            } else {
+                editor.snapshot()
+            };
+            let ack = wire(
+                fixture.handle,
+                &format!(
+                    "{{\"type\":\"delete_ack\",\"id\":{},\"snapshot\":{snapshot}}}",
+                    quoted(string_field(&ready, "id"))
+                ),
+            );
+            assert_status(&ack, if wrong { "rejected" } else { "accepted" });
+            let edit = editor.prepare(fixture.handle, "cycle");
+            assert_status(&edit, if wrong { "none" } else { "edit" });
+            if wrong {
+                assert_eq!(editor.text(), "앞😀 안녕");
+                assert!(editor.marked.is_none());
+            } else {
+                editor.apply_recent(&edit);
+                assert_status(&editor.ack(fixture.handle, &edit), "accepted");
+                assert_eq!(editor.text(), "앞😀 dkssud");
+            }
+        }
+    }
+
+    // Exercise the same two-phase receipt as a native host: the snapshot is taken
+    // after the core passes Delete through, but before the host mutates the text.
+    fn prepare_host_delete(editor: &mut Editor, h: *mut TacitHandle) -> String {
+        let (before, origin) = editor.before_window();
+        let reply = call_at(h, 2, '\0', Some(&before), origin);
+        assert!(
+            !editor.apply(&reply),
+            "Delete must pass through to the host"
+        );
+        let ready = wire(
+            h,
+            &format!(
+                "{{\"type\":\"delete_prepare\",\"snapshot\":{}}}",
+                editor.snapshot()
+            ),
+        );
+        assert_status(&ready, "delete_ready");
+        ready
+    }
+
+    fn ack_host_delete(editor: &Editor, h: *mut TacitHandle, ready: &str) -> String {
+        wire(
+            h,
+            &format!(
+                "{{\"type\":\"delete_ack\",\"id\":{},\"snapshot\":{}}}",
+                quoted(string_field(ready, "id")),
+                editor.snapshot()
+            ),
+        )
+    }
+
+    #[test]
+    fn repeated_host_deletes_preserve_owned_word_and_suffix_through_json() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("앞😀 ", 0);
+        editor.type_captured(fixture.handle, "dkssud  ");
+        editor.settle_capture(fixture.handle);
+        editor.append_external(" suffix");
+        editor.cursor -= " suffix".encode_utf16().count();
+        assert_eq!(editor.text(), "앞😀 안녕   suffix");
+
+        for expected in ["앞😀 안녕  suffix", "앞😀 안녕 suffix"] {
+            let ready = prepare_host_delete(&mut editor, fixture.handle);
+            editor.native_key(2, '\0');
+            assert_eq!(editor.text(), expected);
+            assert_status(
+                &ack_host_delete(&editor, fixture.handle, &ready),
+                "accepted",
+            );
+        }
+        let edit = editor.prepare(fixture.handle, "cycle");
+        assert_status(&edit, "edit");
+        assert_eq!(string_field(&edit, "action"), "mark");
+        assert_eq!(string_field(&edit, "text"), "dkssud");
+        editor.apply_recent(&edit);
+        assert_status(&editor.ack(fixture.handle, &edit), "accepted");
+        assert_eq!(editor.text(), "앞😀 dkssud suffix");
+        assert_eq!(editor.marked, Some(4..10));
+        assert_eq!(editor.cursor, 10);
+    }
+
+    #[test]
+    fn host_delete_retains_unique_owned_word_key_prefix_through_json() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_captured(fixture.handle, "dkssud ");
+        editor.settle_capture(fixture.handle);
+        assert_eq!(editor.text(), "안녕 ");
+        for expected in ["안녕", "안"] {
+            let ready = prepare_host_delete(&mut editor, fixture.handle);
+            editor.native_key(2, '\0');
+            assert_eq!(editor.text(), expected);
+            assert_status(
+                &ack_host_delete(&editor, fixture.handle, &ready),
+                "accepted",
+            );
+        }
+        let edit = editor.prepare(fixture.handle, "cycle");
+        assert_status(&edit, "edit");
+        assert_eq!(string_field(&edit, "text"), "dks");
+        assert_eq!(string_field(&edit, "action"), "mark");
+        editor.apply_recent(&edit);
+        assert_status(&editor.ack(fixture.handle, &edit), "accepted");
+        assert_eq!(editor.text(), "dks");
+        assert_eq!(editor.marked, Some(0..3));
+    }
+
+    #[test]
+    fn stale_host_delete_ack_preserves_newer_pending_receipt_through_json() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_captured(fixture.handle, "dkssud  ");
+        editor.settle_capture(fixture.handle);
+        let first = prepare_host_delete(&mut editor, fixture.handle);
+        editor.native_key(2, '\0');
+        assert_status(
+            &ack_host_delete(&editor, fixture.handle, &first),
+            "accepted",
+        );
+        let second = prepare_host_delete(&mut editor, fixture.handle);
+        assert_ne!(string_field(&first, "id"), string_field(&second, "id"));
+        editor.native_key(2, '\0');
+        assert_status(
+            &ack_host_delete(&editor, fixture.handle, &first),
+            "rejected",
+        );
+        assert_status(
+            &ack_host_delete(&editor, fixture.handle, &second),
+            "accepted",
+        );
+        let edit = editor.prepare(fixture.handle, "cycle");
+        assert_status(&edit, "edit");
+        editor.apply_recent(&edit);
+        assert_status(&editor.ack(fixture.handle, &edit), "accepted");
+        assert_eq!(editor.text(), "dkssud");
+    }
+
+    #[test]
+    fn reconversion_word_end_through_real_json_exports() {
+        let fixture = Fixture::new();
+        enable_recent(fixture.handle);
+        let mut editor = Editor::new("", 0);
+        editor.type_captured(fixture.handle, "dkssud hello ");
+        editor.settle_capture(fixture.handle);
+        assert_eq!(editor.text(), "안녕 hello ");
+        assert!(editor.marked.is_none());
+
+        for cursor in [0, 3] {
+            editor.cursor = cursor;
+            assert_status(&editor.prepare(fixture.handle, "open"), "none");
+            assert_eq!(editor.text(), "안녕 hello ");
+        }
+        editor.cursor = 1;
+        editor.selected_length = 1;
+        let selection = editor.prepare(fixture.handle, "open");
+        assert_status(&selection, "rejected");
+        assert!(selection.contains("selection"));
+        assert_eq!(editor.text(), "안녕 hello ");
+        editor.cursor = 2;
+        editor.selected_length = 0;
+        let open = editor.prepare(fixture.handle, "open");
+        assert_status(&open, "edit");
+        assert_eq!(number_field(&open, "location"), 0);
+        assert_eq!(number_field(&open, "length"), 2);
+        assert_eq!(number_field(&open, "caret"), 6);
+        assert_eq!(string_field(&open, "action"), "mark");
+        assert_eq!(string_field(&open, "text"), "dkssud");
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        assert_eq!(editor.text(), "dkssud hello ");
+        assert_eq!(editor.marked, Some(0..6));
+        assert_eq!(editor.cursor, 6);
+
+        let cycle = editor.prepare(fixture.handle, "cycle");
+        assert_eq!(number_field(&cycle, "location"), 0);
+        assert_eq!(number_field(&cycle, "length"), 6);
+        assert_eq!(number_field(&cycle, "caret"), 2);
+        editor.apply_recent(&cycle);
+        assert_status(&editor.ack(fixture.handle, &cycle), "accepted");
+        assert_eq!(editor.text(), "안녕 hello ");
+        assert_eq!(editor.marked, Some(0..2));
+        assert_eq!(editor.cursor, 2);
+
+        let cancel = editor.prepare(fixture.handle, "cancel");
+        editor.apply_recent(&cancel);
+        assert_status(&editor.ack(fixture.handle, &cancel), "accepted");
+        assert_eq!(editor.text(), "안녕 hello ");
+        assert!(editor.marked.is_none());
+        assert_eq!(editor.cursor, 2);
+
+        let open = editor.prepare(fixture.handle, "open");
+        assert_eq!(number_field(&open, "location"), 0);
+        assert_eq!(number_field(&open, "length"), 2);
+        assert_eq!(number_field(&open, "caret"), 6);
+        editor.apply_recent(&open);
+        assert_status(&editor.ack(fixture.handle, &open), "accepted");
+        let confirm = editor.prepare(fixture.handle, "confirm");
+        editor.apply_recent(&confirm);
+        assert_status(&editor.ack(fixture.handle, &confirm), "accepted");
+        assert_eq!(editor.text(), "dkssud hello ");
+        assert!(editor.marked.is_none());
+        assert_eq!(editor.cursor, 6);
+
+        let reopen = editor.prepare(fixture.handle, "open");
+        assert_eq!(number_field(&reopen, "location"), 0);
+        assert_eq!(number_field(&reopen, "length"), 6);
+        assert_eq!(number_field(&reopen, "caret"), 2);
+        editor.apply_recent(&reopen);
+        assert_status(&editor.ack(fixture.handle, &reopen), "accepted");
+        assert_eq!(editor.text(), "안녕 hello ");
+        assert_eq!(editor.marked, Some(0..2));
+        assert_eq!(editor.cursor, 2);
+        let cancel = editor.prepare(fixture.handle, "cancel");
+        editor.apply_recent(&cancel);
+        assert_status(&editor.ack(fixture.handle, &cancel), "accepted");
+        assert_eq!(editor.text(), "dkssud hello ");
+        assert!(editor.marked.is_none());
+        assert_eq!(editor.cursor, 6);
+    }
+
+    #[test]
     fn historical_cycle_cancel_and_confirm_replay_exact_native_edits() {
         let (fixture, mut editor) = owned_word();
         let original = editor.text();
@@ -982,12 +1231,18 @@ mod tests {
 
     #[test]
     fn historical_selection_edges_changed_text_and_unknown_origin_refuse() {
-        for failure in ["selection", "start", "end", "changed", "foreign_mark"] {
+        for failure in [
+            "selection",
+            "start",
+            "after_delimiter",
+            "changed",
+            "foreign_mark",
+        ] {
             let (fixture, mut editor) = owned_word();
             let start = "앞😀 ".encode_utf16().count();
             match failure {
                 "start" => editor.cursor = start,
-                "end" => editor.cursor = start + 2,
+                "after_delimiter" => editor.cursor = start + 3,
                 "changed" => editor.units[start] = '앗' as u16,
                 "foreign_mark" => editor.marked = Some(start..start + 2),
                 "selection" => editor.selected_length = 1,
@@ -1013,7 +1268,7 @@ mod tests {
 
     #[test]
     fn capture_requires_exact_actual_word_receipt_and_observed_host_boundary() {
-        for failure in ["null", "text", "range", "mark", "id", "stage"] {
+        for failure in ["null", "text", "range", "mark", "id", "stage", "caret"] {
             let fixture = Fixture::new();
             enable_recent(fixture.handle);
             let mut editor = Editor::new("prefix ", 0);
@@ -1045,7 +1300,7 @@ mod tests {
                     } else {
                         "안녕"
                     }),
-                    range_json(9, 0),
+                    range_json(if failure == "caret" { 8 } else { 9 }, 0),
                     if failure == "mark" {
                         range_json(7, 2)
                     } else {
@@ -1226,6 +1481,40 @@ mod tests {
         assert_eq!(std::fs::read(&lexicon).ok(), before);
         assert_eq!(result(ts_end_composition(fixture.handle)), "1");
         assert_status(&wire(fixture.handle, r#"{"type":"capture"}"#), "none");
+    }
+
+    #[test]
+    fn delayed_boundary_capture_accepts_moved_host_caret_before_first_cycle() {
+        for cursor in [1, 2] {
+            let fixture = Fixture::new();
+            enable_recent(fixture.handle);
+            let mut editor = Editor::new("", 0);
+            editor.type_captured(fixture.handle, "dkssud");
+            let (before, origin) = editor.before_window();
+            let space = call_at(fixture.handle, 1, ' ', Some(&before), origin);
+            assert!(!editor.apply(&space));
+            let word = editor.settle_capture(fixture.handle).unwrap();
+            assert_eq!(string_field(&word, "stage"), "word");
+            editor.native_key(1, ' ');
+            assert_eq!(editor.text(), "안녕 ");
+            assert_eq!(editor.cursor, 3);
+            assert_eq!(editor.selected_length, 0);
+            assert!(editor.marked.is_none());
+
+            // The host moves its real caret before acknowledging the pending boundary.
+            editor.cursor = cursor;
+            let capture = editor.settle_capture(fixture.handle).unwrap();
+            assert_eq!(string_field(&capture, "stage"), "boundary");
+            assert_eq!(editor.cursor, cursor);
+            assert_eq!(editor.selected_length, 0);
+
+            let cycle = editor.prepare(fixture.handle, "cycle");
+            editor.apply_recent(&cycle);
+            assert_status(&editor.ack(fixture.handle, &cycle), "accepted");
+            assert_eq!(editor.text(), "dkssud ");
+            assert_eq!(editor.marked, Some(0..6));
+            assert_eq!(editor.cursor, 6);
+        }
     }
 
     #[test]

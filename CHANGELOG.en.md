@@ -19,6 +19,10 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+- Preserve verified macOS reconversion across repeated trailing-separator Backspaces, and retain a shortened word only when its original case-preserving key prefix is uniquely proven by exact before/after receipts. Ambiguous edits remain refused; stale deletion acknowledgements no longer destroy a newer pending receipt. Idle Esc no longer discards ordinary adjacent conversion on the specific unavailable historical-extent refusal.
+- Fixed losing the newest committed macOS word when the caret moves into it immediately after Space, before delayed delimiter acknowledgement. The already-verified word and exact delimiter are revalidated without fabricating a caret; initial insertions, immediate flips, ownership and security remain guarded.
+- macOS recent-word reconversion now accepts the exact end of an acknowledged, unchanged Tacit-owned word, before its delimiter or at document end, including one-letter words. Word starts, selections and unacknowledged captures remain ineligible; provenance, native validation and correction learning rules are unchanged.
+- Fixed the first macOS Shift reading-cycle gesture being blocked after navigation carrying Function/NumericPad event metadata. Navigation preserves an already observed idle baseline without rearming active or interrupted gestures; the 300ms threshold and modifier/security guards remain unchanged.
 - Fixed the first Shift reading-cycle gesture being ignored on an earlier macOS word after mouse movement settles the trailing composition. The already observed all-modifiers-up baseline is retained, preserving delimiters and following text.
 - macOS now preserves recent-word history through navigation with intrinsic Function/NumericPad event flags. Command/Control/Option shortcuts and Fn+letter still invalidate history.
 - macOS keeps keys received during input-session initialization with the host until its policy is ready, avoiding partial native/engine composition state.
