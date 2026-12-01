@@ -130,6 +130,37 @@ struct RecentRange: Codable, Equatable {
     }
 }
 
+/// Exact local readback. Its range is an observed window, NOT a document length.
+/// Both witnesses are supplied/checked by core; a short read never establishes an edge.
+struct LocalObservation: Equatable {
+    let range: RecentRange
+    let text: String
+    let selected: RecentRange
+
+    var json: [String: Any] {
+        ["range": range.json, "text": text, "selected": selected.json, "marked": NSNull()]
+    }
+
+    func matches(_ other: LocalObservation) -> Bool {
+        range == other.range && selected == other.selected && text.utf16.elementsEqual(other.text.utf16)
+    }
+
+    static func read(range: NSRange, selected: NSRange, marked: NSRange,
+                     substring: (NSRange, inout NSRange) -> String?) -> LocalObservation? {
+        guard let requested = RecentRange(range), range.length > 0, range.length <= 4098,
+              let selection = RecentRange(selected), selected.length == 0,
+              selected.location >= range.location, selected.location <= NSMaxRange(range),
+              RecentRange.isAbsentMark(marked) else { return nil }
+        var actual = NSRange(location: NSNotFound, length: NSNotFound)
+        guard let text = substring(range, &actual), actual == range,
+              text.utf16.count == range.length else { return nil }
+        let units = Array(text.utf16)
+        let offset = selected.location - range.location
+        guard offset == units.count || !(0xDC00...0xDFFF).contains(units[offset]) else { return nil }
+        return LocalObservation(range: requested, text: text, selected: selection)
+    }
+}
+
 struct RecentSnapshot: Equatable {
     let documentLength: Int
     let start: Int

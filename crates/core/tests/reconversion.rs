@@ -197,6 +197,306 @@ impl Rig {
     }
 }
 
+fn local_window(r: &mut Rig) -> RecentRange {
+    let RecentReply::LocalTarget { range } = r.session.recent_request(RecentRequest::LocalRead {
+        selected: r.doc.selected,
+    }) else {
+        panic!("missing local target")
+    };
+    range
+}
+
+fn local_cycle(r: &mut Rig) -> String {
+    let window = local_window(r);
+    let reply = r.session.recent_request(RecentRequest::LocalPrepare {
+        observation: r.doc.observe(window),
+    });
+    let RecentReply::Edit {
+        range: replaced,
+        ref text,
+        action,
+        ..
+    } = reply
+    else {
+        panic!("missing local proposal: {reply:?}")
+    };
+    assert_eq!(action, RecentEditAction::Insert);
+    let result = range(
+        window.location,
+        window.length - replaced.length + text.encode_utf16().count() as i64,
+    );
+    let id = r.doc.apply(reply);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::LocalAck {
+            id: id.clone(),
+            observation: Some(r.doc.observe(result)),
+        }),
+        RecentReply::Accepted
+    );
+    id
+}
+
+#[test]
+fn local_words_preserve_real_prefix_suffix_and_emoji_without_document_extent() {
+    for keys in ["dkssud", "gksrmf", "hello", "world"] {
+        let mut r = Rig::new();
+        r.doc.text = "앞😀 ".into();
+        r.doc.selected = range(r.doc.text.encode_utf16().count() as i64, 0);
+        let start = r.doc.selected.location;
+        r.word(keys);
+        let original = r.doc.text.clone();
+        r.doc.text.push_str("뒤🚀 suffix");
+        // The caret may be at word end or immediately after its witnessed host Space.
+        for after_space in [true, false] {
+            if !after_space {
+                r.doc.selected.location -= 1;
+            }
+            local_cycle(&mut r);
+            assert!(r.doc.text.starts_with("앞😀 "));
+            assert!(r.doc.text.ends_with(" 뒤🚀 suffix"));
+            assert_eq!(r.doc.marked, None);
+            assert!(r.doc.selected.location > start);
+            if !after_space {
+                assert_eq!(r.doc.text, format!("{original}뒤🚀 suffix"));
+            }
+            // Next correction starts at the current word end, before the preserved Space.
+            r.doc.selected.location += 1;
+        }
+    }
+}
+
+#[test]
+fn delayed_combined_receipt_proves_word_and_space_with_guarded_left_only() {
+    for moved_left in [false, true] {
+        let mut r = Rig::new();
+        for ch in "gksrmf".chars() {
+            assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+        }
+        assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+        let RecentReply::Capture {
+            id,
+            range: word,
+            stage,
+            ..
+        } = r.session.recent_request(RecentRequest::Capture)
+        else {
+            panic!()
+        };
+        assert_eq!(stage, CaptureStage::Word); // No successful immediate Word receipt.
+        r.doc.insert_text(" ", None);
+        if moved_left {
+            r.doc.selected.location -= 1;
+        }
+        let observation = r.doc.observe(range(word.location, word.length + 1));
+        assert_eq!(
+            r.session.recent_request(RecentRequest::CaptureCommitted {
+                id,
+                moved_left,
+                observation,
+            }),
+            RecentReply::Accepted
+        );
+        local_cycle(&mut r);
+        assert_eq!(r.doc.text, "gksrmf ");
+    }
+    let mut r = Rig::new();
+    for ch in "dkssud".chars() {
+        r.session.handle(Key::Letter(ch), &mut r.doc);
+    }
+    r.session.handle(Key::Printable(' '), &mut r.doc);
+    let RecentReply::Capture {
+        id, range: word, ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!()
+    };
+    r.doc.insert_text(" ", None);
+    r.doc.selected.location -= 1;
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::CaptureCommitted {
+            id,
+            moved_left: false,
+            observation: r.doc.observe(range(word.location, word.length + 1)),
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    assert!(r.engine.pending().is_empty());
+}
+
+#[test]
+fn local_refuses_changed_word_witnesses_selection_foreign_mark_and_stale_receipts() {
+    for failure in ["word", "left", "right", "selection", "mark", "range"] {
+        let mut r = Rig::new();
+        r.doc.text = "😀 ".into();
+        r.doc.selected = range(3, 0);
+        r.word("dkssud");
+        let window = local_window(&mut r);
+        let mut observation = r.doc.observe(window);
+        match failure {
+            "word" => observation.text = " 안냥 ".into(),
+            "left" => observation.text = ".안녕 ".into(),
+            "right" => observation.text = " 안녕!".into(),
+            "selection" => observation.selected.length = 1,
+            "mark" => observation.marked = Some(range(3, 2)),
+            _ => observation.range.location += 1,
+        }
+        let reply = r
+            .session
+            .recent_request(RecentRequest::LocalPrepare { observation });
+        assert!(!matches!(reply, RecentReply::Edit { .. }), "{failure}");
+        assert!(r.engine.pending().is_empty());
+    }
+    for failure in [
+        "word",
+        "left",
+        "right",
+        "selection",
+        "mark",
+        "null",
+        "invalidate",
+        "stale",
+    ] {
+        let mut r = Rig::new();
+        r.doc.text = "😀 ".into();
+        r.doc.selected = range(3, 0);
+        r.word("dkssud");
+        let window = local_window(&mut r);
+        let reply = r.session.recent_request(RecentRequest::LocalPrepare {
+            observation: r.doc.observe(window),
+        });
+        let id = r.doc.apply(reply);
+        let result = range(2, 8); // witnessed space + dkssud + space
+        let mut observation = r.doc.observe(result);
+        match failure {
+            "word" => observation.text = " dkssux ".into(),
+            "left" => observation.text = ".dkssud ".into(),
+            "right" => observation.text = " dkssud!".into(),
+            "selection" => observation.selected.location += 1,
+            "mark" => observation.marked = Some(range(3, 6)),
+            "invalidate" => {
+                r.session.recent_request(RecentRequest::Invalidate);
+            }
+            _ => {}
+        }
+        let reply = r.session.recent_request(RecentRequest::LocalAck {
+            id: if failure == "stale" {
+                "999999".into()
+            } else {
+                id
+            },
+            observation: (failure != "null").then_some(observation),
+        });
+        assert!(matches!(reply, RecentReply::Rejected { .. }), "{failure}");
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn local_repeat_is_one_occurrence_not_repeated_learning_examples() {
+    let root = std::env::temp_dir().join(format!("tacit-local-repeat-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("lexicon.json");
+    let _ = std::fs::remove_file(&path);
+    let engine = Arc::new(LearningEngine::new(
+        Box::new(SplittingEngine::new(
+            Box::new(HeuristicEngine::new()),
+            EnglishModel::shared(),
+        )),
+        Some(path),
+    ));
+    let mut r = Rig::with_engine(engine);
+    r.word("dkssud");
+    let window = local_window(&mut r);
+    let observation = r.doc.observe(window);
+    let proposal = r.session.recent_request(RecentRequest::LocalPrepare {
+        observation: observation.clone(),
+    });
+    assert!(matches!(
+        r.session
+            .recent_request(RecentRequest::LocalPrepare { observation }),
+        RecentReply::Rejected { .. }
+    ));
+    assert!(r.engine.pending().is_empty());
+    let id = r.doc.apply(proposal);
+    let receipt = r.doc.observe(range(0, 7));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::LocalAck {
+            id: id.clone(),
+            observation: Some(receipt.clone())
+        }),
+        RecentReply::Accepted
+    );
+    let once = r.engine.pending();
+    assert_eq!(once.get("dkssud"), Some(&Language::English));
+    assert!(matches!(
+        r.session.recent_request(RecentRequest::LocalAck {
+            id,
+            observation: Some(receipt)
+        }),
+        RecentReply::Rejected { .. }
+    ));
+    for _ in 0..12 {
+        local_cycle(&mut r);
+        assert_eq!(
+            r.engine.pending(),
+            once,
+            "baseline return and alternation do not add examples"
+        );
+        assert!(r.engine.learned().is_empty());
+    }
+    drop(r);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn distinct_retained_identical_occurrences_are_distinct_learning_examples() {
+    // LearningEngine intentionally reloads an empty store for each stateless learn(None).
+    // Promotion requires the same real persisted store used by production.
+    let root = std::env::temp_dir().join(format!("tacit-local-distinct-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("lexicon.json");
+    let _ = std::fs::remove_file(&path);
+    let engine = Arc::new(LearningEngine::new(
+        Box::new(SplittingEngine::new(
+            Box::new(HeuristicEngine::new()),
+            EnglishModel::shared(),
+        )),
+        Some(path),
+    ));
+    let mut r = Rig::with_engine(engine);
+    r.word("dkssud");
+    r.word("dkssud");
+    assert_eq!(r.doc.text, "안녕 안녕 ");
+    r.doc.selected = range(2, 0);
+    local_cycle(&mut r);
+    assert_eq!(r.engine.pending().get("dkssud"), Some(&Language::English));
+    assert!(r.engine.learned().is_empty());
+    r.doc.selected = range(9, 0); // second occurrence translated by the first edit
+    local_cycle(&mut r);
+    assert_eq!(r.doc.text, "dkssud dkssud ");
+    assert_eq!(r.engine.learned().get("dkssud"), Some(&Language::English));
+    drop(r);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_terminal_word_never_infers_end_of_document_from_a_short_read() {
+    let mut r = Rig::new();
+    for ch in "dkssud".chars() {
+        r.session.handle(Key::Letter(ch), &mut r.doc);
+    }
+    assert!(r.session.end_composition(&mut r.doc));
+    r.capture(CaptureStage::Word);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::LocalRead {
+            selected: r.doc.selected
+        }),
+        RecentReply::None
+    );
+    assert!(r.engine.pending().is_empty());
+}
+
 fn range_with_boundary(r: RecentRange, boundary: &str, stage: CaptureStage) -> RecentRange {
     range(
         r.location,

@@ -128,6 +128,10 @@ class TacitController: IMKInputController {
     private var dispatchRevision: UInt64 = 0
     private var boundaryPending = false
     private var pendingWordProof: PendingWordProof?
+    private var delayedCapture: PendingWordProof?
+    private var delayedCaptureMovedLeft = false
+    private var queuedExplicitCycle = false
+    private var localEdit: PendingLocalEdit?
     private var pendingDelete: PendingDelete?
     private var deleteReading = false
     private var heldShift = HeldShiftGesture()
@@ -147,6 +151,17 @@ class TacitController: IMKInputController {
         let range: NSRange
         let word: String
         let delimiter: String
+        let dispatchRevision: UInt64
+        let historyRevision: UInt64
+    }
+
+    private struct PendingLocalEdit {
+        let session: Session
+        let id: String
+        let range: NSRange
+        let expected: String
+        let before: LocalObservation
+        let caret: Int
         let dispatchRevision: UInt64
         let historyRevision: UInt64
     }
@@ -249,6 +264,7 @@ class TacitController: IMKInputController {
         }
         if pendingDelete != nil { settleDelete(input, token) }
         guard current(token) else { return }
+        if localEdit != nil { invalidateHistory() }
         if historicalOpen {
             heldShift.cancel()
             _ = historical("confirm", input)
@@ -282,11 +298,38 @@ class TacitController: IMKInputController {
         if applying && deleteReading { dispatchRevision &+= 1 }
         if event.type == .flagsChanged {
             if applying { heldShift.suppress(event); return false }
-            if heldShift.update(event), current(token) { dispatchCycle(input, token) }
+            if heldShift.update(event), current(token) { _ = dispatchCycle(input, token) }
             return false // The host always receives its original modifier event.
         }
         if applying { heldShift.suppress(event) }
         else { heldShift.keyDown(event) }
+
+        let explicitCycle = event.keyCode == 49 &&
+            event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .shift
+        if explicitCycle {
+            heldShift.cancel()
+            // One intent while capture settles; issued replacements reject/coalesce repeats.
+            if localEdit != nil || applying { return true }
+            queuedExplicitCycle = true
+            let consumed = delayedCapture != nil ? true : dispatchCycle(input, token, allowLocal: true)
+            if delayedCapture == nil { queuedExplicitCycle = false }
+            return consumed
+        }
+        if delayedCapture != nil, !delayedCaptureMovedLeft, !applying,
+           event.keyCode == 123, !event.isARepeat,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty {
+            // Exactly one host Left after Space is navigation evidence, not an edit.
+            // Do not reconcile the stale bridge context or retire its unaccepted ticket.
+            delayedCaptureMovedLeft = true
+            return false
+        }
+        if localEdit != nil || delayedCapture != nil {
+            // A timer never owns ordinary input. Cancel its authority before processing
+            // this event. During a synchronous native callback, forward it to the host.
+            let nativeCallback = applying
+            invalidateHistory()
+            if nativeCallback { return false }
+        }
 
         // Shift+Esc is an ordinary host shortcut, never historical cancel/cycle.
         if event.keyCode == 53, event.modifierFlags.contains(.shift) {
@@ -359,35 +402,37 @@ class TacitController: IMKInputController {
 
     /// The same Cycle command owns current composition and historical transactions.
     /// A fresh right press after the left-hold threshold reaches this dispatcher.
-    private func dispatchCycle(_ input: IMKTextInput, _ token: Session) {
-        guard let ime = ime, current(token) else { return }
+    private func dispatchCycle(_ input: IMKTextInput, _ token: Session, allowLocal: Bool = false) -> Bool {
+        guard let ime = ime, current(token) else { return false }
+        if delayedCapture != nil || localEdit != nil { return true }
         if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) {
             if current(token) { heldShift.cancel() }
-            return
+            return current(token)
         }
-        guard current(token) else { return }
+        guard current(token) else { return false }
+        if delayedCapture != nil { return true }
         if historicalOpen {
             if historical("cycle", input) == .failed, current(token) { heldShift.cancel() }
-            return
+            return true
         }
         if composition.markedText == nil {
-            switch historical("cycle", input) {
-            case .applied: return
+            switch historical("cycle", input, allowLocal: allowLocal) {
+            case .applied: return true
             case .failed:
                 if current(token) { heldShift.cancel() }
-                return
+                return true
             case .none: break
             }
         }
-        // Preserve the existing adjacent-window cycle when no historical target applies.
-        // The core still requires its exact committed text and caret; no target is a no-op.
-        guard current(token) else { return }
+        // Preserve the existing independently validated adjacent-window cycle. A local
+        // refusal never reaches this fallback; only absence of a local target does.
+        guard current(token) else { return false }
         guard let before = textBeforeCaret(input, token), current(token) else {
             if current(token) { heldShift.cancel() }
-            return
+            return current(token)
         }
         dispatchRevision &+= 1
-        _ = run(ts_key(ime, Kind.cycle.rawValue, 0, before.text, before.bridgeStart), input, token)
+        return run(ts_key(ime, Kind.cycle.rawValue, 0, before.text, before.bridgeStart), input, token)
     }
 
     private func hasAccess(_ input: IMKTextInput, _ token: Session) -> Bool? {
@@ -501,6 +546,10 @@ class TacitController: IMKInputController {
         historicalOpen = false
         boundaryPending = false
         pendingWordProof = nil
+        delayedCapture = nil
+        delayedCaptureMovedLeft = false
+        queuedExplicitCycle = false
+        localEdit = nil
         pendingDelete = nil
         _ = recent(["type": "invalidate"])
     }
@@ -514,6 +563,10 @@ class TacitController: IMKInputController {
         historicalOpen = false
         boundaryPending = false
         pendingWordProof = nil
+        delayedCapture = nil
+        delayedCaptureMovedLeft = false
+        queuedExplicitCycle = false
+        localEdit = nil
         pendingDelete = nil
         deleteReading = false
         deferredCommit = false
@@ -642,6 +695,21 @@ class TacitController: IMKInputController {
             observation = nil
         }
         guard uninterrupted() else { return false }
+        if observation == nil, !delimiter.isEmpty, RecentRange.isAbsentMark(marked),
+           let selection = RecentRange(selected), selection.length == 0,
+           (stage == "word" || !stable || actual != requested || (text.map({ !exact($0, expected) }) ?? true)) {
+            // Native IPC may still expose the old mark/word echo just after insertText.
+            // Retain the immutable issued ticket, not an accepted Word-stage receipt.
+            let pending = PendingWordProof(session: token, id: id, range: range, word: word,
+                                           delimiter: delimiter, dispatchRevision: revision,
+                                           historyRevision: history)
+            delayedCapture = pending
+            delayedCaptureMovedLeft = false
+            scheduleReconversionRead(after: 0.050) { [weak self] in
+                self?.settleCommittedCapture(input, pending, final: false)
+            }
+            return true
+        }
         let reply = recent(["type": "capture_ack", "id": id, "stage": stage,
                             "observation": observation.map { $0 as Any } ?? NSNull()])
         guard reply?.status == "accepted" else {
@@ -663,9 +731,181 @@ class TacitController: IMKInputController {
         return true
     }
 
+    /// A short bounded IPC settlement window, injectable without real timers in tests.
+    func scheduleReconversionRead(after delay: TimeInterval, _ action: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+    }
+
+    private func localObservation(_ input: IMKTextInput, _ token: Session,
+                                  range: NSRange, allowedCarets: Set<Int>? = nil,
+                                  onInvalid: (() -> Void)? = nil) -> LocalObservation? {
+        let dispatch = dispatchRevision, history = historyRevision
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == dispatch && historyRevision == history
+        }
+        guard uninterrupted() else { return nil }
+        let access = hasAccess(input, token)
+        guard uninterrupted() else { return nil }
+        guard access == true else { onInvalid?(); return nil }
+        let selected = input.selectedRange()
+        guard uninterrupted() else { return nil }
+        let marked = input.markedRange()
+        guard uninterrupted() else { return nil }
+        guard let selection = RecentRange(selected), selection.length == 0,
+              allowedCarets.map({ $0.contains(selected.location) }) ?? true,
+              RecentRange.isAbsentMark(marked) else { onInvalid?(); return nil }
+        let observation = LocalObservation.read(range: range, selected: selected, marked: marked) {
+            input.string(from: $0, actualRange: &$1)
+        }
+        return uninterrupted() ? observation : nil
+    }
+
+    private func settleCommittedCapture(_ input: IMKTextInput, _ pending: PendingWordProof, final: Bool) {
+        let token = pending.session
+        func uninterrupted() -> Bool {
+            current(token) && delayedCapture?.id == pending.id &&
+                dispatchRevision == pending.dispatchRevision && historyRevision == pending.historyRevision
+        }
+        guard uninterrupted(), !pending.delimiter.isEmpty else { return }
+        let range = NSRange(location: pending.range.location,
+                            length: pending.range.length + pending.delimiter.utf16.count)
+        let movedLeft = delayedCaptureMovedLeft
+        let caret = NSMaxRange(range) - (movedLeft ? 1 : 0)
+        var invalid = movedLeft && pending.delimiter != " "
+        let first = localObservation(input, token, range: range, allowedCarets: [caret], onInvalid: { invalid = true })
+        guard uninterrupted() else { return }
+        let second = localObservation(input, token, range: range, allowedCarets: [caret], onInvalid: { invalid = true })
+        guard uninterrupted() else { return }
+        if invalid || movedLeft != delayedCaptureMovedLeft || [first, second].compactMap({ $0 }).contains(where: {
+            !$0.text.utf16.elementsEqual((pending.word + pending.delimiter).utf16) ||
+                $0.selected.native != NSRange(location: caret, length: 0)
+        }) { invalidateHistory(); return }
+        if let first = first, let second = second, first.matches(second),
+           first.text.utf16.elementsEqual((pending.word + pending.delimiter).utf16),
+           first.selected.native == NSRange(location: caret, length: 0) {
+            let ack = recent(["type": "capture_committed", "id": pending.id,
+                              "moved_left": movedLeft, "observation": first.json])
+            guard uninterrupted() else { return }
+            guard ack?.status == "accepted" else { invalidateHistory(); return }
+            let execute = queuedExplicitCycle
+            delayedCapture = nil
+            delayedCaptureMovedLeft = false
+            queuedExplicitCycle = false
+            if execute { _ = dispatchCycle(input, token, allowLocal: true) }
+        } else if !final {
+            scheduleReconversionRead(after: 0.150) { [weak self] in
+                self?.settleCommittedCapture(input, pending, final: true)
+            }
+        } else {
+            invalidateHistory()
+        }
+    }
+
+    /// A committed local transaction never manufactures a document extent or native mark.
+    private func localCycle(_ input: IMKTextInput, _ token: Session) -> HistoricalResult {
+        guard current(token), !applying, localEdit == nil, delayedCapture == nil,
+              composition.markedText == nil, !historicalOpen else { return .failed }
+        let dispatch = dispatchRevision, history = historyRevision
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == dispatch && historyRevision == history
+        }
+        let selected = input.selectedRange()
+        guard uninterrupted(), let selection = RecentRange(selected) else { return .failed }
+        let target = recent(["type": "local_read", "selected": selection.json])
+        guard uninterrupted() else { return .failed }
+        if target?.status == "none" || target?.status == "disabled" { return .none }
+        guard target?.status == "local_target", let window = target?.range?.native else {
+            invalidateHistory(); return .failed
+        }
+        let first = localObservation(input, token, range: window)
+        guard uninterrupted() else { return .failed }
+        let second = localObservation(input, token, range: window)
+        guard uninterrupted() else { return .failed }
+        guard let before = first, let second = second, before.matches(second), before.selected == selection else {
+            invalidateHistory(); return .failed
+        }
+        let proposal = recent(["type": "local_prepare", "observation": before.json])
+        guard uninterrupted() else { return .failed }
+        guard proposal?.status == "edit", proposal?.action == "insert", let id = proposal?.id,
+              let range = proposal?.range?.native, let text = proposal?.text, let caret = proposal?.caret,
+              range.length > 0, range.location >= window.location,
+              NSMaxRange(range) <= NSMaxRange(window), !text.isEmpty, text.utf16.count <= 1024,
+              text.utf16.count < NSNotFound - range.location,
+              caret == range.location + text.utf16.count else {
+            invalidateHistory(); return .failed
+        }
+        let expected = (before.text as NSString).replacingCharacters(
+            in: NSRange(location: range.location - window.location, length: range.length), with: text)
+        let resultWindow = NSRange(location: window.location, length: expected.utf16.count)
+        guard let _ = RecentRange(resultWindow), resultWindow.length <= 4098 else {
+            invalidateHistory(); return .failed
+        }
+        dispatchRevision &+= 1
+        let pending = PendingLocalEdit(session: token, id: id, range: resultWindow, expected: expected,
+                                       before: before, caret: caret, dispatchRevision: dispatchRevision, historyRevision: history)
+        localEdit = pending
+        applying = true
+        deferredCommit = false
+        input.insertText(text, replacementRange: range)
+        guard current(token) else { return .failed }
+        applying = false
+        guard localEdit?.id == id, !deferredCommit else {
+            deferredCommit = false
+            invalidateHistory(); return .failed
+        }
+        settleLocalEdit(input, pending, attempt: 0)
+        return .applied
+    }
+
+    private func settleLocalEdit(_ input: IMKTextInput, _ pending: PendingLocalEdit, attempt: Int) {
+        let token = pending.session
+        func uninterrupted() -> Bool {
+            current(token) && localEdit?.id == pending.id &&
+                dispatchRevision == pending.dispatchRevision && historyRevision == pending.historyRevision
+        }
+        guard uninterrupted() else { return }
+        var invalid = false
+        let first = localObservation(input, token, range: pending.range,
+                                     allowedCarets: [pending.caret, pending.before.selected.location],
+                                     onInvalid: { invalid = true })
+        guard uninterrupted() else { return }
+        let second = localObservation(input, token, range: pending.range,
+                                     allowedCarets: [pending.caret, pending.before.selected.location],
+                                     onInvalid: { invalid = true })
+        guard uninterrupted() else { return }
+        if invalid { invalidateHistory(); return }
+        for observed in [first, second].compactMap({ $0 }) {
+            let issued = observed.text.utf16.elementsEqual(pending.expected.utf16) &&
+                observed.selected.native == NSRange(location: pending.caret, length: 0)
+            // Each positive read must itself be compatible with the immutable old echo
+            // or issued result. A later old getter can NEVER erase a foreign observation.
+            // A larger new window has no independently known old suffix: fail closed.
+            let old = pending.range.location == pending.before.range.location &&
+                pending.range.length <= pending.before.range.length &&
+                observed.selected == pending.before.selected &&
+                observed.text.utf16.elementsEqual(pending.before.text.utf16.prefix(pending.range.length))
+            if !issued && !old { invalidateHistory(); return }
+        }
+        if let first = first, let second = second, first.matches(second),
+           first.text.utf16.elementsEqual(pending.expected.utf16),
+           first.selected.native == NSRange(location: pending.caret, length: 0) {
+            let ack = recent(["type": "local_ack", "id": pending.id, "observation": first.json])
+            guard uninterrupted() else { return }
+            localEdit = nil
+            if ack?.status != "accepted" { invalidateHistory() }
+        } else if attempt < 2 {
+            scheduleReconversionRead(after: attempt == 0 ? 0.050 : 0.150) { [weak self] in
+                self?.settleLocalEdit(input, pending, attempt: attempt + 1)
+            }
+        } else {
+            _ = recent(["type": "local_ack", "id": pending.id, "observation": NSNull()])
+            if uninterrupted() { invalidateHistory() }
+        }
+    }
+
     private enum HistoricalResult { case none, applied, failed }
 
-    private func historical(_ action: String, _ input: IMKTextInput) -> HistoricalResult {
+    private func historical(_ action: String, _ input: IMKTextInput, allowLocal: Bool = false) -> HistoricalResult {
         let wasOpen = historicalOpen
         guard let token = session(input), current(token) else { return wasOpen ? .failed : .none }
         let revision = historyRevision
@@ -683,6 +923,7 @@ class TacitController: IMKInputController {
         guard current(token), historyRevision == revision, dispatchRevision == dispatch else { return .failed }
         guard let before = observedBefore else {
             if opening, unavailableExtent {
+                if allowLocal { return localCycle(input, token) }
                 // No historical operation started. Retire only its provenance;
                 // the core still validates the exact adjacent text and caret.
                 invalidateHistory()

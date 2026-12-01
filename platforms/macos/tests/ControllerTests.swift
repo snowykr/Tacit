@@ -4,6 +4,27 @@ import ObjectiveC.runtime
 
 private final class TestTacitController: TacitController {
     var simulatedSecureInputEnabled = false
+    var capturesReconversionTimers = false
+    var reconversionTimers: [(TimeInterval, () -> Void)] = []
+
+    override func scheduleReconversionRead(after delay: TimeInterval, _ action: @escaping () -> Void) {
+        if capturesReconversionTimers { reconversionTimers.append((delay, action)) }
+        else { super.scheduleReconversionRead(after: delay, action) }
+    }
+
+    func fireReconversionTimer() {
+        precondition(!reconversionTimers.isEmpty)
+        reconversionTimers.removeFirst().1()
+    }
+
+    func drainReconversionTimers() {
+        var remaining = 8
+        while !reconversionTimers.isEmpty {
+            precondition(remaining > 0, "retries must be bounded")
+            remaining -= 1
+            fireReconversionTimer()
+        }
+    }
 
     override func secureInputEnabled() -> Bool {
         simulatedSecureInputEnabled
@@ -85,7 +106,16 @@ struct ControllerTests {
             ("navigation_metadata_interruptions", testNavigationMetadataInterruptions),
             ("navigation_metadata_clock", testNavigationMetadataClock),
             ("lifecycle_read_reentrancy", testLifecycleReadReentrancy),
-            ("empty_mark_bounds", testEmptyMarkBounds)
+            ("empty_mark_bounds", testEmptyMarkBounds),
+            ("explicit_shift_space", testExplicitShiftSpace),
+            ("explicit_shift_space_idle", testExplicitShiftSpaceIdle),
+            ("local_general_words", testLocalGeneralWords),
+            ("local_delayed_capture_intent", testLocalDelayedCaptureIntent),
+            ("local_capture_interruptions", testLocalCaptureInterruptions),
+            ("local_refusals", testLocalRefusals),
+            ("local_delayed_receipt_repeat", testLocalDelayedReceiptAndRepeat),
+            ("local_foreign_then_old_receipt", testLocalForeignThenOldReceipt),
+            ("local_receipt_ordinary_input", testLocalReceiptOrdinaryInput)
         ]
         let filter = environment["TACIT_TEST_FILTER"]
         precondition(filter == nil || cases.contains { $0.0 == filter }, "unknown TACIT_TEST_FILTER")
@@ -2728,6 +2758,260 @@ struct ControllerTests {
         precondition(snapshot(NSRange(location: 4, length: 0)) == nil, "out-of-document empty marks remain invalid")
         precondition(snapshot(NSRange(location: -1, length: 0)) == nil, "negative empty mark remains invalid")
         precondition(snapshot(NSRange(location: 1, length: 1))?.marked == RecentRange(NSRange(location: 1, length: 1)), "nonempty historical mark remains exact and active")
+    }
+
+    private static let localZeroExtentClass: AnyClass = {
+        let base: AnyClass = object_getClass(RecordingClient(text: ""))!
+        let subclass: AnyClass = objc_allocateClassPair(base, "LocalZeroExtentRecordingClient", 0)!
+        let selector = #selector(RecordingClient.length)
+        let original = unsafeBitCast(method_getImplementation(class_getInstanceMethod(base, selector)!),
+                                     to: (@convention(c) (AnyObject, Selector) -> Int).self)
+        let zero: @convention(block) (AnyObject) -> Int = { client in
+            _ = original(client, selector)
+            return 0
+        }
+        precondition(class_addMethod(subclass, selector, imp_implementationWithBlock(zero), "q@:"))
+        objc_registerClassPair(subclass)
+        return subclass
+    }()
+
+    private static var localLexicon: URL {
+        URL(fileURLWithPath: ProcessInfo.processInfo.environment["TACIT_TEST_HOME"]!)
+            .appendingPathComponent("Library/Application Support/tacit/lexicon.json")
+    }
+
+    private static func localLearning() -> NSDictionary? {
+        guard FileManager.default.fileExists(atPath: localLexicon.path) else { return nil }
+        return try! JSONSerialization.jsonObject(with: Data(contentsOf: localLexicon)) as? NSDictionary
+    }
+
+    private static func localFixture(keys: String = "gksrmf", prefix: String = "", suffix: String = "",
+                                     delayed: Bool = false) -> (RecordingClient, TestTacitController) {
+        if FileManager.default.fileExists(atPath: localLexicon.path) { try! FileManager.default.removeItem(at: localLexicon) }
+        let client = RecordingClient(text: prefix + suffix)
+        client.setConformingRangeReadEchoes(true)
+        object_setClass(client, localZeroExtentClass)
+        client.setSelection(NSRange(location: prefix.utf16.count, length: 0))
+        let controller = makeController(client)
+        controller.capturesReconversionTimers = true
+        controller.activateServer(client)
+        for key in keys { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        // The native word insertion has issued, but the immediate receipt is partial.
+        client.setPartialDocumentReads(delayed)
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        client.typeText(" ")
+        client.setPartialDocumentReads(false)
+        return (client, controller)
+    }
+
+    private static func explicitCycle(_ client: RecordingClient, _ controller: TestTacitController,
+                                      repeating: Bool = false) -> Bool {
+        press(" ", keyCode: 49, controller: controller, client: client, modifiers: .shift, repeating: repeating)
+    }
+
+    private static func testExplicitShiftSpace() {
+        let (client, controller, start) = historicalFixture(textView: true)
+        precondition(explicitCycle(client, controller))
+        expectMark(client, at: start, text: "dkssud", "explicit shortcut retains full-length native historical pathway")
+        precondition(client.documentText == "앞😀 dkssud hello ")
+        let current = RecordingClient(text: "")
+        current.setConformingRangeReadEchoes(true)
+        let composing = makeController(current)
+        composing.activateServer(current)
+        for key in "gksrmf" { precondition(press(String(key), keyCode: 0, controller: composing, client: current)) }
+        precondition(explicitCycle(current, composing))
+        expectMark(current, at: 0, text: "gksrmf", "explicit shortcut also cycles current composition, without typing Space")
+    }
+
+    private static func testExplicitShiftSpaceIdle() {
+        let client = RecordingClient(text: "")
+        let controller = makeController(client)
+        controller.activateServer(client)
+        precondition(!explicitCycle(client, controller), "no word passes ShiftSpace to host")
+        precondition(press(" ", keyCode: 49, controller: controller, client: client, modifiers: .option))
+        precondition(!explicitCycle(client, controller), "paused input passes ShiftSpace to host")
+        precondition(client.insertTextCallCount == 0 && client.setMarkedTextCallCount == 0)
+        let policy = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TACIT_HOME"]!).appendingPathComponent("apps.json")
+        precondition(!FileManager.default.fileExists(atPath: policy.path))
+        try! Data("{\"client\":{\"enabled\":false}}".utf8).write(to: policy)
+        defer { try! FileManager.default.removeItem(at: policy) }
+        let disabled = makeController(client)
+        disabled.activateServer(client)
+        precondition(!explicitCycle(client, disabled), "disabled policy passes ShiftSpace to host")
+        for modifiers: NSEvent.ModifierFlags in [[.shift, .control], [.shift, .command], [.shift, .function]] {
+            precondition(!press(" ", keyCode: 49, controller: disabled, client: client, modifiers: modifiers))
+        }
+    }
+
+    private static func testLocalGeneralWords() {
+        for modifiers: NSEvent.ModifierFlags in [[.shift, .control], [.shift, .command], [.shift, .function]] {
+            let (client, controller) = localFixture()
+            let text = client.documentText, inserts = client.insertTextCallCount
+            precondition(!press(" ", keyCode: 49, controller: controller, client: client, modifiers: modifiers))
+            precondition(client.documentText == text && client.insertTextCallCount == inserts, "extra modifiers are not explicit reconversion")
+        }
+        for (keys, word, alternative) in [("gksrmf", "한글", "gksrmf"), ("hello", "hello", "ㅗ디ㅣㅐ"), ("dkssud", "안녕", "dkssud")] {
+            let prefix = "앞😀 ", suffix = "뒤🚀 existing"
+            let (client, controller) = localFixture(keys: keys, prefix: prefix, suffix: suffix)
+            precondition(client.documentText == prefix + word + " " + suffix)
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(explicitCycle(client, controller))
+            precondition(client.documentText == prefix + alternative + " " + suffix)
+            precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks)
+            expectRange(client.nativeSelection, NSRange(location: prefix.utf16.count + alternative.utf16.count, length: 0), "local word-only replacement caret precedes unchanged delimiter")
+            precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+            let learned = localLearning()
+            for _ in 0..<12 { precondition(explicitCycle(client, controller)) }
+            precondition(localLearning() == learned, "one occurrence cannot promote repeated toggles or baseline returns")
+        }
+    }
+
+    private static func testLocalDelayedCaptureIntent() {
+        do {
+            let (client, controller) = localFixture(delayed: true)
+            let text = client.documentText, inserts = client.insertTextCallCount
+            controller.drainReconversionTimers()
+            precondition(client.documentText == text && client.insertTextCallCount == inserts,
+                         "read settlement alone never performs unsolicited replacement")
+            precondition(localLearning() == nil)
+        }
+        for moveLeft in [false, true] {
+            let (client, controller) = localFixture(prefix: "😀 ", suffix: "suffix🚀", delayed: true)
+            let original = client.documentText
+            controller.commitComposition(client) // Same-owner idle callbacks are not edits.
+            if moveLeft {
+                precondition(!press("", keyCode: 123, controller: controller, client: client))
+                client.setSelection(NSRange(location: client.nativeSelection.location - 1, length: 0))
+            }
+            let inserts = client.insertTextCallCount
+            precondition(explicitCycle(client, controller))
+            precondition(explicitCycle(client, controller, repeating: true))
+            precondition(client.documentText == original && client.insertTextCallCount == inserts)
+            precondition(controller.reconversionTimers.first?.0 == 0.050)
+            controller.fireReconversionTimer()
+            precondition(client.documentText == "😀 gksrmf suffix🚀", "early intent executes automatically after current word+delimiter proof")
+            precondition(client.insertTextCallCount == inserts + 1)
+            controller.drainReconversionTimers()
+            precondition(client.insertTextCallCount == inserts + 1)
+        }
+        let (client, controller) = localFixture(delayed: true)
+        precondition(explicitCycle(client, controller))
+        client.setWrongActualRange(true)
+        controller.fireReconversionTimer()
+        precondition(controller.reconversionTimers.first?.0 == 0.150)
+        client.setWrongActualRange(false)
+        controller.fireReconversionTimer()
+        precondition(client.documentText == "gksrmf ", "unavailable 50ms read can settle at bounded 200ms attempt")
+    }
+
+    private static func testLocalCaptureInterruptions() {
+        for failure in ["key", "focus", "secure", "selection", "mark", "word", "second left"] {
+            let (client, controller) = localFixture(delayed: true)
+            precondition(explicitCycle(client, controller))
+            let inserts = client.insertTextCallCount
+            let other = RecordingClient(text: "other")
+            switch failure {
+            case "key": precondition(press("d", keyCode: 0, controller: controller, client: client))
+            case "focus": controller.activateServer(other)
+            case "secure": controller.simulatedSecureInputEnabled = true
+            case "selection": client.setSelection(NSRange(location: 1, length: 1))
+            case "mark": client.setMarkedText("foreign", selectionRange: NSRange(location: 7, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            case "word":
+                client.setSelection(NSRange(location: 0, length: 2)); client.typeText("가나")
+                client.setSelection(NSRange(location: 3, length: 0))
+            default:
+                for _ in 0..<2 { precondition(!press("", keyCode: 123, controller: controller, client: client)); client.setSelection(NSRange(location: client.nativeSelection.location - 1, length: 0)) }
+            }
+            let text = client.documentText
+            controller.drainReconversionTimers()
+            precondition(client.documentText == text && client.insertTextCallCount == inserts, failure)
+            precondition(localLearning() == nil, "cancelled/stale capture never learns")
+            controller.simulatedSecureInputEnabled = false
+        }
+    }
+
+    private static func testLocalRefusals() {
+        for failure in ["word", "left", "right", "selection", "mark", "actual"] {
+            let (client, controller) = localFixture(prefix: "😀 ", suffix: "tail")
+            // Settle the ordinary boundary before introducing the hostile observation.
+            precondition(!press("", keyCode: 124, controller: controller, client: client))
+            switch failure {
+            case "word": client.setSelection(NSRange(location: 3, length: 2)); client.typeText("가나")
+            case "left": client.setSelection(NSRange(location: 2, length: 1)); client.typeText("!")
+            case "right": client.setSelection(NSRange(location: 5, length: 1)); client.typeText("!")
+            case "selection": client.setSelection(NSRange(location: 3, length: 1))
+            case "mark": client.setMarkedText("foreign", selectionRange: NSRange(location: 7, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            default: client.setWrongActualRange(true)
+            }
+            if !["selection", "mark"].contains(failure) { client.setSelection(NSRange(location: 5, length: 0)) }
+            let text = client.documentText, inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            _ = explicitCycle(client, controller)
+            controller.drainReconversionTimers()
+            precondition(client.documentText == text && client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks, failure)
+            precondition(localLearning() == nil)
+        }
+    }
+
+    private static func testLocalDelayedReceiptAndRepeat() {
+        let (client, controller) = localFixture()
+        client.setIgnoreRangedInsertText(true)
+        let inserts = client.insertTextCallCount
+        precondition(explicitCycle(client, controller))
+        precondition(client.documentText == "한글 " && client.insertTextCallCount == inserts + 1)
+        precondition(localLearning() == nil)
+        for _ in 0..<5 { precondition(explicitCycle(client, controller, repeating: true)) }
+        precondition(client.insertTextCallCount == inserts + 1, "issued work rejects/coalesces fast repeats")
+        // Model the host finally applying the already-issued insertion, not a second IMK edit.
+        client.setSelection(NSRange(location: 0, length: 2)); client.typeText("gksrmf")
+        controller.fireReconversionTimer()
+        precondition(client.documentText == "gksrmf " && client.insertTextCallCount == inserts + 1)
+        precondition((localLearning()?["once"] as? [String: String])?["gksrmf"] == "english")
+        controller.drainReconversionTimers()
+    }
+
+    private static func testLocalForeignThenOldReceipt() {
+        let (client, controller) = localFixture(keys: "g")
+        let old = client.documentText
+        var issued = ""
+        client.setInsertTextCallback {
+            issued = client.documentText
+            onRead(client, number: 4) {
+                client.setSelection(NSRange(location: 1, length: 1)); client.typeText("!")
+                client.setSelection(NSRange(location: 1, length: 0))
+                onRead(client, number: 1) {
+                    client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count)); client.typeText(old)
+                    client.setSelection(NSRange(location: 2, length: 0))
+                }
+            }
+        }
+        precondition(explicitCycle(client, controller))
+        client.setInsertTextCallback(nil)
+        client.setReadCallback(nil)
+        precondition(localLearning() == nil, "foreign first observation cannot be erased by later old echo")
+        client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count)); client.typeText(issued)
+        controller.drainReconversionTimers()
+        precondition(localLearning() == nil, "later issued result cannot resurrect cancelled receipt")
+    }
+
+    private static func testLocalReceiptOrdinaryInput() {
+        for synchronous in [false, true] {
+            let (client, controller) = localFixture()
+            if synchronous {
+                client.setInsertTextCallback {
+                    // A nested ordinary event is forwarded, not silently consumed/dropped.
+                    precondition(!press("x", keyCode: 0, controller: controller, client: client))
+                    client.typeText("x")
+                }
+            } else { client.setIgnoreRangedInsertText(true) }
+            precondition(explicitCycle(client, controller))
+            client.setInsertTextCallback(nil)
+            if !synchronous { precondition(press("d", keyCode: 0, controller: controller, client: client)) }
+            let text = client.documentText, inserts = client.insertTextCallCount
+            controller.drainReconversionTimers()
+            precondition(client.documentText == text && client.insertTextCallCount == inserts)
+            precondition(localLearning() == nil)
+            if synchronous { precondition(client.documentText == "gksrmfx ") }
+        }
     }
 
     private static func makeController(_ client: RecordingClient) -> TestTacitController {

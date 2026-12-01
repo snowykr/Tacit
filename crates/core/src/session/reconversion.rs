@@ -117,6 +117,23 @@ pub enum RecentRequest {
         stage: CaptureStage,
         observation: Option<CaptureObservation>,
     },
+    /// Settled word+host-delimiter receipt, optionally following one witnessed Left.
+    CaptureCommitted {
+        id: String,
+        /// Adapter observed exactly one plain Left after host Space, with no edits.
+        moved_left: bool,
+        observation: CaptureObservation,
+    },
+    LocalRead {
+        selected: RecentRange,
+    },
+    LocalPrepare {
+        observation: CaptureObservation,
+    },
+    LocalAck {
+        id: String,
+        observation: Option<CaptureObservation>,
+    },
     Prepare {
         action: RecentAction,
         snapshot: Snapshot,
@@ -152,6 +169,21 @@ impl<'de> Deserialize<'de> for RecentRequest {
                 stage: CaptureStage,
                 observation: Option<CaptureObservation>,
             },
+            CaptureCommitted {
+                id: String,
+                moved_left: bool,
+                observation: CaptureObservation,
+            },
+            LocalRead {
+                selected: RecentRange,
+            },
+            LocalPrepare {
+                observation: CaptureObservation,
+            },
+            LocalAck {
+                id: String,
+                observation: Option<CaptureObservation>,
+            },
             Prepare {
                 action: RecentAction,
                 snapshot: Snapshot,
@@ -182,6 +214,18 @@ impl<'de> Deserialize<'de> for RecentRequest {
                 stage,
                 observation,
             },
+            Wire::CaptureCommitted {
+                id,
+                moved_left,
+                observation,
+            } => Self::CaptureCommitted {
+                id,
+                moved_left,
+                observation,
+            },
+            Wire::LocalRead { selected } => Self::LocalRead { selected },
+            Wire::LocalPrepare { observation } => Self::LocalPrepare { observation },
+            Wire::LocalAck { id, observation } => Self::LocalAck { id, observation },
             Wire::Prepare { action, snapshot } => Self::Prepare { action, snapshot },
             Wire::Ack { id, snapshot } => Self::Ack { id, snapshot },
             Wire::DeletePrepare { snapshot } => Self::DeletePrepare { snapshot },
@@ -211,6 +255,9 @@ pub enum RecentReply {
         range: RecentRange,
         text: String,
         caret: i64,
+    },
+    LocalTarget {
+        range: RecentRange,
     },
     DeleteReady {
         id: String,
@@ -280,6 +327,8 @@ struct Entry {
     baseline: Language,
     language: Language,
     ready: bool,
+    /// One committed local correction is one learning example, not each toggle.
+    local_recorded: bool,
 }
 
 impl Entry {
@@ -315,6 +364,15 @@ struct Pending {
     before: Snapshot,
 }
 
+struct PendingLocal {
+    id: u64,
+    occurrence: u64,
+    range: RecentRange,
+    text: String,
+    language: Language,
+    before: CaptureObservation,
+}
+
 struct PendingDelete {
     id: u64,
     occurrence: u64,
@@ -329,6 +387,7 @@ pub(super) struct Recent {
     capture: Option<Capture>,
     open: Option<Open>,
     pending: Option<Pending>,
+    local: Option<PendingLocal>,
     delete: Option<PendingDelete>,
 }
 
@@ -342,6 +401,7 @@ impl Default for Recent {
             capture: None,
             open: None,
             pending: None,
+            local: None,
             delete: None,
         }
     }
@@ -360,6 +420,7 @@ impl Recent {
         self.capture = None;
         self.open = None;
         self.pending = None;
+        self.local = None;
         self.delete = None;
     }
 
@@ -382,6 +443,7 @@ impl Recent {
                 .as_ref()
                 .map_or(0, |o| o.original.len() + o.text.len())
             + self.pending.as_ref().map_or(0, |p| p.text.len())
+            + self.local.as_ref().map_or(0, |p| p.text.len())
     }
 
     fn room(&mut self, extra: usize, protect: Option<u64>, adding: bool) -> bool {
@@ -445,6 +507,14 @@ impl InputSession {
                 stage,
                 observation,
             } => self.recent_capture_ack(&id, stage, observation),
+            RecentRequest::CaptureCommitted {
+                id,
+                moved_left,
+                observation,
+            } => self.recent_capture_committed(&id, moved_left, observation),
+            RecentRequest::LocalRead { selected } => self.recent_local_read(selected),
+            RecentRequest::LocalPrepare { observation } => self.recent_local_prepare(observation),
+            RecentRequest::LocalAck { id, observation } => self.recent_local_ack(&id, observation),
             RecentRequest::Prepare { action, snapshot } => self.recent_prepare(action, snapshot),
             RecentRequest::Ack { id, snapshot } => self.recent_ack(&id, snapshot),
             RecentRequest::DeletePrepare { snapshot } => self.recent_delete_prepare(snapshot),
@@ -454,7 +524,10 @@ impl InputSession {
 
     /// Ordinary keys/mode/pause/commit cannot bypass a proposed or open historical edit.
     pub fn recent_busy(&self) -> bool {
-        self.recent.open.is_some() || self.recent.pending.is_some() || self.recent.delete.is_some()
+        self.recent.open.is_some()
+            || self.recent.pending.is_some()
+            || self.recent.local.is_some()
+            || self.recent.delete.is_some()
     }
 
     /// Same-field composition termination. False means historical termination is required
@@ -596,6 +669,7 @@ impl InputSession {
             baseline,
             language,
             ready: false,
+            local_recorded: false,
         });
         self.recent.capture = Some(Capture {
             id,
@@ -740,6 +814,214 @@ impl InputSession {
             e.language = c.language;
             e.range.length = new_length;
             e.ready = true;
+        }
+        RecentReply::Accepted
+    }
+
+    fn recent_capture_committed(
+        &mut self,
+        id: &str,
+        moved_left: bool,
+        observation: CaptureObservation,
+    ) -> RecentReply {
+        let Some(c) = &self.recent.capture else {
+            return rejected("stale_capture");
+        };
+        if parse_id(id) != Some(c.id) {
+            return rejected("stale_capture");
+        }
+        let Some(e) = self.recent.entry(c.occurrence) else {
+            return rejected("stale_capture");
+        };
+        let expected = format!("{}{}", c.text, e.boundary);
+        let range = RecentRange {
+            location: e.range.location,
+            length: utf16_len(&expected) as i64,
+        };
+        let Some(end) = range.end() else {
+            self.recent.fail_capture();
+            return rejected("range_overflow");
+        };
+        // The only navigation waiver is one observed plain Left after ASCII Space.
+        // Never infer an old caret from a short echo or accept an arbitrary in-word caret.
+        let caret = if moved_left && e.boundary == " " {
+            end - 1
+        } else if !moved_left {
+            end
+        } else {
+            self.recent.fail_capture();
+            return rejected("capture_selection");
+        };
+        if e.boundary.is_empty()
+            || observation.range != range
+            || !local_observation_valid(&observation)
+            || observation.text != expected
+            || observation.selected
+                != (RecentRange {
+                    location: caret,
+                    length: 0,
+                })
+        {
+            self.recent.fail_capture();
+            return rejected("capture_mismatch");
+        }
+        // Reuse the existing translation/ownership settlement, now with Boundary semantics.
+        self.recent.capture.as_mut().unwrap().stage = CaptureStage::Boundary;
+        self.recent_capture_ack(id, CaptureStage::Boundary, Some(observation))
+    }
+
+    fn local_candidate(&self, selected: RecentRange) -> Option<&Entry> {
+        if selected.length != 0 || selected.end().is_none() {
+            return None;
+        }
+        self.recent.entries.iter().rev().find(|e| {
+            let Some(end) = e.range.end() else {
+                return false;
+            };
+            e.ready
+                && !e.boundary.is_empty()
+                && (e.range.location == 0 || !e.left.is_empty())
+                && e.range.location < selected.location
+                && (selected.location <= end
+                    || end.checked_add(utf16_len(&e.boundary) as i64) == Some(selected.location))
+        })
+    }
+
+    fn recent_local_read(&self, selected: RecentRange) -> RecentReply {
+        if selected.length != 0 || selected.end().is_none() {
+            return rejected("selection");
+        }
+        if !self.policy.enabled
+            || self.paused
+            || self.recent_busy()
+            || !self.word.is_empty()
+            || self.is_converting()
+            || self.recent.capture.is_some()
+        {
+            return RecentReply::None;
+        }
+        let Some(e) = self.local_candidate(selected) else {
+            return RecentReply::None;
+        };
+        let Some(range) = local_extent(e) else {
+            return rejected("range_overflow");
+        };
+        RecentReply::LocalTarget { range }
+    }
+
+    fn recent_local_prepare(&mut self, observation: CaptureObservation) -> RecentReply {
+        if self.recent_busy() {
+            return rejected("edit_pending");
+        }
+        if !self.policy.enabled
+            || self.paused
+            || !self.word.is_empty()
+            || self.is_converting()
+            || self.recent.capture.is_some()
+        {
+            return rejected("inactive");
+        }
+        let Some(e) = self.local_candidate(observation.selected) else {
+            return RecentReply::None;
+        };
+        if !local_observation_valid(&observation)
+            || local_extent(e) != Some(observation.range)
+            || observation.text != format!("{}{}{}", e.left, e.text, e.boundary)
+        {
+            self.recent.clear();
+            return rejected("ownership_mismatch");
+        }
+        let Some((language, text)) = self.recent_next(&e.keys, e.language, &e.text) else {
+            return RecentReply::None;
+        };
+        let occurrence = e.id;
+        let range = e.range;
+        if !self.recent.room(text.len(), Some(occurrence), false) {
+            return rejected("payload_limit");
+        }
+        let Some(caret) = range.location.checked_add(utf16_len(&text) as i64) else {
+            return rejected("range_overflow");
+        };
+        let Some(id) = self.recent.id() else {
+            self.recent.clear();
+            return rejected("id_exhausted");
+        };
+        // A committed local replacement is not a logical native mark. Retire the adjacent
+        // window without finalizing/learning it; learning belongs only to the receipt below.
+        self.last_commit = None;
+        self.recent.local = Some(PendingLocal {
+            id,
+            occurrence,
+            range,
+            text: text.clone(),
+            language,
+            before: observation,
+        });
+        RecentReply::Edit {
+            id: id.to_string(),
+            action: RecentEditAction::Insert,
+            range,
+            text,
+            caret,
+        }
+    }
+
+    fn recent_local_ack(
+        &mut self,
+        id: &str,
+        observation: Option<CaptureObservation>,
+    ) -> RecentReply {
+        let Some(p) = &self.recent.local else {
+            return rejected("stale_edit");
+        };
+        if parse_id(id) != Some(p.id) {
+            return rejected("stale_edit");
+        }
+        let Some(e) = self.recent.entry(p.occurrence) else {
+            return rejected("stale_occurrence");
+        };
+        let expected = format!("{}{}{}", e.left, p.text, e.boundary);
+        let expected_range = RecentRange {
+            location: p.before.range.location,
+            length: utf16_len(&expected) as i64,
+        };
+        let caret = p.range.location.checked_add(utf16_len(&p.text) as i64);
+        if !observation.as_ref().is_some_and(|o| {
+            local_observation_valid(o)
+                && o.range == expected_range
+                && o.text == expected
+                && Some(o.selected.location) == caret
+                && o.selected.length == 0
+        }) {
+            self.recent.clear();
+            return rejected("postflight_mismatch");
+        }
+        let p = self.recent.local.take().unwrap();
+        let length = utf16_len(&p.text) as i64;
+        if !self.recent_translate(p.occurrence, p.range, length) {
+            self.recent.clear();
+            return rejected("range_overflow");
+        }
+        let e = self
+            .recent
+            .entries
+            .iter_mut()
+            .find(|e| e.id == p.occurrence)
+            .unwrap();
+        let learning = if p.language != e.baseline && !e.local_recorded {
+            e.local_recorded = true;
+            Some((e.keys.clone(), e.baseline))
+        } else {
+            None
+        };
+        e.text = p.text;
+        e.language = p.language;
+        e.range.length = length;
+        self.previous_language = Some(e.language.sentence_language());
+        if let Some((keys, baseline)) = learning {
+            // Per-occurrence settlement replaces ordinary last_recorded dedup here:
+            // two retained identical words are two examples, toggling one word is not.
+            self.engine.learn(&keys, p.language, Some(baseline));
         }
         RecentReply::Accepted
     }
@@ -906,7 +1188,7 @@ impl InputSession {
     }
 
     fn recent_prepare(&mut self, action: RecentAction, snapshot: Snapshot) -> RecentReply {
-        if self.recent.pending.is_some() {
+        if self.recent.pending.is_some() || self.recent.local.is_some() {
             return rejected("edit_pending");
         }
         if !self.policy.enabled || self.paused {
@@ -1126,6 +1408,34 @@ impl InputSession {
             .retain(|e| e.id == occurrence || e.ready);
         true
     }
+}
+
+/// A local window has an observed extent, never an inferred document extent.
+fn local_observation_valid(o: &CaptureObservation) -> bool {
+    o.range.end().is_some()
+        && o.range.length > 0
+        && o.range.length <= MAX_SNAPSHOT as i64
+        && utf16_len(&o.text) as i64 == o.range.length
+        && o.marked.is_none()
+        && o.selected.length == 0
+        && o.selected.location >= o.range.location
+        && o.selected.location <= o.range.end().unwrap()
+        && usize::try_from(o.selected.location - o.range.location)
+            .ok()
+            .is_some_and(|n| byte_at(&o.text, n).is_some())
+}
+
+fn local_extent(e: &Entry) -> Option<RecentRange> {
+    if e.boundary.is_empty() || (e.range.location != 0 && e.left.is_empty()) {
+        return None;
+    }
+    let location = e.range.location.checked_sub(utf16_len(&e.left) as i64)?;
+    let length = (utf16_len(&e.left) as i64)
+        .checked_add(e.range.length)?
+        .checked_add(utf16_len(&e.boundary) as i64)?;
+    let range = RecentRange { location, length };
+    range.end()?;
+    Some(range)
 }
 
 fn edges(snapshot: &Snapshot, e: &Entry, range: RecentRange) -> bool {

@@ -11,6 +11,8 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Added
 
+- Explicit reading-cycle shortcuts: Shift+Space on macOS and Ctrl+Shift+Space on Windows. Existing macOS two-Shift gestures and Windows/Linux Shift+Esc remain available; Windows Japanese alternate-width Shift+Space is unchanged.
+- On macOS, hosts without total document extent can use Shift+Space for direct committed-word replacement when the owned word, left context and right delimiter can be verified exactly. Bounded asynchronous readback settles native commits without a manual one-second wait. This path does not reopen a marked composition and refuses terminal words without a delimiter or unverifiable ranges. Other input, focus and security changes cancel pending correction authority.
 - On macOS, re-read a recent unchanged whole English/Korean word typed through Tacit from an interior caret, even after more typing or navigation. Open with Esc where existing policy permits or hold left Shift ≥300ms and press right Shift. Each fresh right press immediately cycles while left stays held; release right between presses, then release left before Esc cancellation or Enter confirmation, preserving delimiters and following text. Support requires a public-IMK-contract client with exact document/range access; original inputs are retained transiently for at most 20 recent words, and unsupported clients keep ordinary typing.
 
 ### Changed
