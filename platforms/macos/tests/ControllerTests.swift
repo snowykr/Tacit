@@ -1501,11 +1501,15 @@ struct ControllerTests {
             return (client, controller)
         }
 
-        do {
+        for useShift in [false, true] {
             let (client, controller) = fixture()
             let before = evidence()
             for (index, text) in ["dkssud ", "안녕 ", "dkssud "].enumerated() {
-                precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client), "plain Esc \(index) must cycle the adjacent commit before any Backspace")
+                if useShift {
+                    heldShift(controller, client)
+                } else {
+                    precondition(press("\u{1b}", keyCode: 53, controller: controller, client: client), "plain Esc \(index) must cycle the adjacent commit before any Backspace")
+                }
                 precondition(client.documentText == text, "adjacent cycle must retain the host delimiter")
                 expectRange(client.nativeSelection, NSRange(location: text.utf16.count, length: 0), "adjacent cycle caret follows the delimiter")
                 precondition(RecentRange.isAbsentMark(client.nativeMarkedRange), "adjacent cycle inserts rather than opening a historical mark")
@@ -1521,7 +1525,8 @@ struct ControllerTests {
 
         // Seven boundary-receipt reads precede the idle historical snapshot's
         // access, length, selection and raw mark getters, respectively.
-        for read in 8...11 {
+        for scenario in [false, true].flatMap({ useShift in (8...11).map { (useShift, $0) } }) {
+            let (useShift, read) = scenario
             for interruption in ["nested key", "secure", "owner"] {
                 let (client, controller) = fixture()
                 let other = RecordingClient(text: "other")
@@ -1537,9 +1542,10 @@ struct ControllerTests {
                     }
                     client.setReadCallback { preconditionFailure("superseded snapshot must stop reading") }
                 }
-                _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
+                if useShift { heldShift(controller, client) }
+                else { _ = press("\u{1b}", keyCode: 53, controller: controller, client: client) }
                 client.setReadCallback(nil)
-                precondition(fired, "exercise \(interruption) at snapshot getter \(read)")
+                precondition(fired, "exercise \(interruption) at snapshot getter \(read), Shift=\(useShift)")
                 if interruption == "nested key" {
                     expectMark(client, at: 3, text: "ㅎ", "nested composition survives the superseded Esc")
                     precondition(client.documentText == "안녕 ㅎ" && client.setMarkedTextCallCount == marks + 1 && client.insertTextCallCount == inserts)
@@ -1562,9 +1568,18 @@ struct ControllerTests {
             precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client), "escapeToApp must pass plain Esc to the host")
             precondition(client.documentText == "안녕 " && client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts && evidence() == before, "escapeToApp must not edit or learn")
             expectRange(client.nativeSelection, NSRange(location: 3, length: 0), "escapeToApp preserves caret")
+            // An app-owned Escape may already settle the adjacent window. Exercise
+            // the explicit alternative on a fresh commit, not after that shortcut.
+            let (shiftClient, shiftController) = fixture()
+            let shiftMarks = shiftClient.setMarkedTextCallCount, shiftInserts = shiftClient.insertTextCallCount
+            let shiftEvidence = evidence()
+            heldShift(shiftController, shiftClient)
+            precondition(shiftClient.documentText == "dkssud " && shiftClient.setMarkedTextCallCount == shiftMarks && shiftClient.insertTextCallCount == shiftInserts + 1, "explicit Shift correction must work even when the app owns Esc")
+            precondition(RecentRange.isAbsentMark(shiftClient.nativeMarkedRange) && evidence() == shiftEvidence, "fallback changes only the adjacent word without historical ownership or early learning")
         }
 
-        for anomaly in ["interior", "foreign mark", "changed word"] {
+        for scenario in [false, true].flatMap({ useShift in ["interior", "foreign mark", "changed word"].map { (useShift, $0) } }) {
+            let (useShift, anomaly) = scenario
             let (client, controller) = fixture()
             switch anomaly {
             case "interior":
@@ -1578,8 +1593,9 @@ struct ControllerTests {
             }
             let text = client.documentText, selection = client.nativeSelection, mark = client.nativeMarkedRange
             let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount, before = evidence()
-            _ = press("\u{1b}", keyCode: 53, controller: controller, client: client)
-            precondition(client.documentText == text && client.nativeSelection == selection && client.nativeMarkedRange == mark, "\(anomaly) must not be reopened or replaced")
+            if useShift { heldShift(controller, client) }
+            else { _ = press("\u{1b}", keyCode: 53, controller: controller, client: client) }
+            precondition(client.documentText == text && client.nativeSelection == selection && client.nativeMarkedRange == mark, "\(anomaly), Shift=\(useShift) must not be reopened or replaced")
             precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts && evidence() == before, "\(anomaly) must not edit or learn")
         }
     }

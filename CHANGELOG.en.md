@@ -19,6 +19,7 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+- On macOS, the held-left/right-Shift gesture now falls back to exact just-committed adjacent-word correction when total document extent is unavailable, as plain Esc already did. Historical document/range validation and app Escape policy remain intact; this does not claim to fix duplicate Shift-event delivery or arbitrary historical reconversion.
 - Preserve verified macOS reconversion across repeated trailing-separator Backspaces, and retain a shortened word only when its original case-preserving key prefix is uniquely proven by exact before/after receipts. Ambiguous edits remain refused; stale deletion acknowledgements no longer destroy a newer pending receipt. Idle Esc no longer discards ordinary adjacent conversion on the specific unavailable historical-extent refusal.
 - Fixed losing the newest committed macOS word when the caret moves into it immediately after Space, before delayed delimiter acknowledgement. The already-verified word and exact delimiter are revalidated without fabricating a caret; initial insertions, immediate flips, ownership and security remain guarded.
 - macOS recent-word reconversion now accepts the exact end of an acknowledged, unchanged Tacit-owned word, before its delimiter or at document end, including one-letter words. Word starts, selections and unacknowledged captures remain ineligible; provenance, native validation and correction learning rules are unchanged.

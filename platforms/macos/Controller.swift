@@ -671,17 +671,20 @@ class TacitController: IMKInputController {
         let revision = historyRevision
         let dispatch = dispatchRevision
         var unavailableExtent = false
+        // Both explicit entry points may fall back to the core's exact adjacent
+        // correction. An unavailable extent cannot authorize a historical edit.
+        let opening = !wasOpen && historicalOwnership == nil && (action == "open" || action == "cycle")
         let observedBefore: RecentSnapshot?
-        if !wasOpen, historicalOwnership == nil, action == "open" {
+        if opening {
             observedBefore = snapshot(input, token, onUnavailableExtent: { unavailableExtent = true })
         } else {
             observedBefore = historicalSnapshot(input, token)
         }
         guard current(token), historyRevision == revision, dispatchRevision == dispatch else { return .failed }
         guard let before = observedBefore else {
-            if !wasOpen, historicalOwnership == nil, action == "open", unavailableExtent {
+            if opening, unavailableExtent {
                 // No historical operation started. Retire only its provenance;
-                // ordinary Esc still validates its exact adjacent text and caret.
+                // the core still validates the exact adjacent text and caret.
                 invalidateHistory()
                 return .none
             }
