@@ -204,7 +204,22 @@ pub fn key_for(vk: u32) -> Option<Key> {
     if is_ignored(vk) {
         return None;
     }
-    let (shift, ctrl, alt) = (is_down(VK_SHIFT), is_down(VK_CONTROL), is_down(VK_MENU));
+    let mods = held_mods();
+    // SAFETY: plain Win32 query of the Caps Lock toggle state.
+    let caps = unsafe { GetKeyState(VK_CAPITAL) } & 1 != 0;
+    key_for_state(vk, mods, caps)
+}
+
+fn key_for_state(vk: u32, mods: Mods, caps: bool) -> Option<Key> {
+    if is_ignored(vk) {
+        return None;
+    }
+    let Mods { shift, ctrl, alt } = mods;
+    // Keep Shift+Space's Japanese width behavior. The explicit cycle command
+    // uses a distinct chord and remains independent of Escape-to-app policy.
+    if vk == VK_SPACE && ctrl && shift && !alt {
+        return Some(Key::Cycle);
+    }
     if ctrl || alt {
         // ⌃J / ⌃K: the Japanese reading as hiragana / katakana, when a phrase is showing
         // (the session commits and passes them on otherwise).
@@ -219,7 +234,7 @@ pub fn key_for(vk: u32) -> Option<Key> {
     }
     Some(match vk {
         0x41..=0x5A => {
-            let upper = shift != (unsafe { GetKeyState(VK_CAPITAL) } & 1 != 0);
+            let upper = shift != caps;
             let c = vk as u8 as char;
             Key::Letter(if upper { c } else { c.to_ascii_lowercase() })
         }
@@ -245,6 +260,49 @@ pub fn key_for(vk: u32) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_cycle_preserves_space_width_and_other_shortcuts() {
+        for ctrl in [false, true] {
+            for shift in [false, true] {
+                for alt in [false, true] {
+                    let mods = Mods { ctrl, shift, alt };
+                    let expected = if ctrl && shift && !alt {
+                        Key::Cycle
+                    } else if ctrl || alt {
+                        Key::Other
+                    } else if shift {
+                        Key::ShiftSpace
+                    } else {
+                        Key::Printable(' ')
+                    };
+                    assert_eq!(key_for_state(VK_SPACE, mods, false), Some(expected));
+                }
+            }
+        }
+        let cycle = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        assert_eq!(key_for_state(VK_TAB, cycle, false), Some(Key::Other));
+        assert_eq!(key_for_state(VK_SHIFT as u32, cycle, false), None);
+        assert_eq!(
+            key_for_state(0x41, Mods::NONE, true),
+            Some(Key::Letter('A'))
+        );
+        assert_eq!(
+            key_for_state(
+                0x41,
+                Mods {
+                    shift: true,
+                    ..Mods::NONE
+                },
+                true
+            ),
+            Some(Key::Letter('a'))
+        );
+    }
 
     #[test]
     fn keys_become_assignable_keys() {
