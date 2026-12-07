@@ -1,5 +1,8 @@
-//! Bounded, transient ownership of whole committed words. Native edits are proposals until
-//! an exact receipt arrives; ordinary TextClient output is never an acknowledgement.
+//! Bounded, transient ownership of committed words, plus original-owned segments after
+//! verified adjacent delimiter deletion. Segment receipts prove only the observed prefix,
+//! word, caret and optional right witness, not a new word boundary or outside-document text.
+//! Native edits are proposals until an exact receipt arrives; ordinary TextClient output
+//! is never an acknowledgement.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -111,11 +114,23 @@ pub enum RecentRequest {
     Enable {
         enabled: bool,
     },
+    /// Shortcut reservation is policy-only and must never mutate ownership.
+    CycleStatus,
     Capture,
     CaptureAck {
         id: String,
         stage: CaptureStage,
         observation: Option<CaptureObservation>,
+    },
+    /// Pure eligibility query before reading offset zero for leading-marker retirement.
+    CaptureMarkerRead {
+        id: String,
+    },
+    /// Exact retirement of an originally witnessed leading FEFF after Word acknowledgement.
+    /// This is not a general coordinate rebase or a document-extent receipt.
+    CaptureRetireMarker {
+        id: String,
+        observation: CaptureObservation,
     },
     /// Settled word+host-delimiter receipt, optionally following one witnessed Left.
     CaptureCommitted {
@@ -142,6 +157,22 @@ pub enum RecentRequest {
         id: String,
         snapshot: Option<Snapshot>,
     },
+    /// Only the immediately adjacent owned ASCII delimiter may grant segment authority.
+    DelimiterRead {
+        selected: RecentRange,
+    },
+    DelimiterPrepare {
+        observation: CaptureObservation,
+        right: Option<CaptureObservation>,
+    },
+    DelimiterAck {
+        id: String,
+        observation: Option<CaptureObservation>,
+    },
+    /// Failed host delimiter reads retire adjacent authority without finalizing it.
+    DelimiterCancel,
+    /// Settle a verified adjacent correction, retaining an uncorrected issued word.
+    IdleCommit,
     DeletePrepare {
         snapshot: Snapshot,
     },
@@ -163,11 +194,19 @@ impl<'de> Deserialize<'de> for RecentRequest {
             Enable {
                 enabled: bool,
             },
+            CycleStatus {},
             Capture {},
             CaptureAck {
                 id: String,
                 stage: CaptureStage,
                 observation: Option<CaptureObservation>,
+            },
+            CaptureMarkerRead {
+                id: String,
+            },
+            CaptureRetireMarker {
+                id: String,
+                observation: CaptureObservation,
             },
             CaptureCommitted {
                 id: String,
@@ -192,6 +231,19 @@ impl<'de> Deserialize<'de> for RecentRequest {
                 id: String,
                 snapshot: Option<Snapshot>,
             },
+            DelimiterRead {
+                selected: RecentRange,
+            },
+            DelimiterPrepare {
+                observation: CaptureObservation,
+                right: Option<CaptureObservation>,
+            },
+            DelimiterAck {
+                id: String,
+                observation: Option<CaptureObservation>,
+            },
+            DelimiterCancel {},
+            IdleCommit {},
             DeletePrepare {
                 snapshot: Snapshot,
             },
@@ -204,6 +256,7 @@ impl<'de> Deserialize<'de> for RecentRequest {
 
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Enable { enabled } => Self::Enable { enabled },
+            Wire::CycleStatus {} => Self::CycleStatus,
             Wire::Capture {} => Self::Capture,
             Wire::CaptureAck {
                 id,
@@ -214,6 +267,10 @@ impl<'de> Deserialize<'de> for RecentRequest {
                 stage,
                 observation,
             },
+            Wire::CaptureMarkerRead { id } => Self::CaptureMarkerRead { id },
+            Wire::CaptureRetireMarker { id, observation } => {
+                Self::CaptureRetireMarker { id, observation }
+            }
             Wire::CaptureCommitted {
                 id,
                 moved_left,
@@ -228,6 +285,13 @@ impl<'de> Deserialize<'de> for RecentRequest {
             Wire::LocalAck { id, observation } => Self::LocalAck { id, observation },
             Wire::Prepare { action, snapshot } => Self::Prepare { action, snapshot },
             Wire::Ack { id, snapshot } => Self::Ack { id, snapshot },
+            Wire::DelimiterRead { selected } => Self::DelimiterRead { selected },
+            Wire::DelimiterPrepare { observation, right } => {
+                Self::DelimiterPrepare { observation, right }
+            }
+            Wire::DelimiterAck { id, observation } => Self::DelimiterAck { id, observation },
+            Wire::DelimiterCancel {} => Self::DelimiterCancel,
+            Wire::IdleCommit {} => Self::IdleCommit,
             Wire::DeletePrepare { snapshot } => Self::DeletePrepare { snapshot },
             Wire::DeleteAck { id, snapshot } => Self::DeleteAck { id, snapshot },
             Wire::Invalidate {} => Self::Invalidate,
@@ -317,6 +381,12 @@ struct Origin {
     left: String,
 }
 
+/// This is NOT a whole-word boundary or document-end witness. Only a verified deletion
+/// of this occurrence's immediately adjacent owned ASCII Space can create it.
+struct OwnedSegment {
+    right: String,
+}
+
 struct Entry {
     id: u64,
     keys: String,
@@ -324,6 +394,7 @@ struct Entry {
     range: RecentRange,
     left: String,
     boundary: String,
+    segment: Option<OwnedSegment>,
     baseline: Language,
     language: Language,
     ready: bool,
@@ -332,8 +403,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn right(&self) -> &str {
+        self.segment
+            .as_ref()
+            .map_or(self.boundary.as_str(), |s| s.right.as_str())
+    }
+
     fn payload(&self) -> usize {
-        self.keys.len() + self.text.len() + self.left.len() + self.boundary.len()
+        self.keys.len() + self.text.len() + self.left.len() + self.right().len()
     }
 }
 
@@ -373,6 +450,13 @@ struct PendingLocal {
     before: CaptureObservation,
 }
 
+struct PendingDelimiter {
+    id: u64,
+    occurrence: u64,
+    before: CaptureObservation,
+    right: String,
+}
+
 struct PendingDelete {
     id: u64,
     occurrence: u64,
@@ -389,6 +473,7 @@ pub(super) struct Recent {
     pending: Option<Pending>,
     local: Option<PendingLocal>,
     delete: Option<PendingDelete>,
+    delimiter: Option<PendingDelimiter>,
 }
 
 impl Default for Recent {
@@ -403,6 +488,7 @@ impl Default for Recent {
             pending: None,
             local: None,
             delete: None,
+            delimiter: None,
         }
     }
 }
@@ -422,6 +508,7 @@ impl Recent {
         self.pending = None;
         self.local = None;
         self.delete = None;
+        self.delimiter = None;
     }
 
     pub(super) fn clear_origin(&mut self) {
@@ -444,6 +531,10 @@ impl Recent {
                 .map_or(0, |o| o.original.len() + o.text.len())
             + self.pending.as_ref().map_or(0, |p| p.text.len())
             + self.local.as_ref().map_or(0, |p| p.text.len())
+            + self
+                .delimiter
+                .as_ref()
+                .map_or(0, |p| p.before.text.len() + p.right.len())
     }
 
     fn room(&mut self, extra: usize, protect: Option<u64>, adding: bool) -> bool {
@@ -483,7 +574,47 @@ impl InputSession {
     /// The sole historical request boundary. Callers enable it only with authoritative
     /// document coordinates, and apply Edit replies synchronously before sending Ack.
     pub fn recent_request(&mut self, request: RecentRequest) -> RecentReply {
-        if self.recent.delete.is_some() && !matches!(&request, RecentRequest::DeleteAck { .. }) {
+        if matches!(&request, RecentRequest::CycleStatus) {
+            return if self.policy.enabled && !self.paused {
+                RecentReply::Accepted
+            } else {
+                RecentReply::Disabled
+            };
+        }
+        if let RecentRequest::CaptureMarkerRead { id } = &request {
+            return self.recent_capture_marker_read(id);
+        }
+        if let RecentRequest::CaptureRetireMarker { id, .. } = &request {
+            // Reject stale callers before generic transaction invalidation. In particular,
+            // an old marker receipt cannot cancel a newer native deletion receipt.
+            if self
+                .recent
+                .capture
+                .as_ref()
+                .is_none_or(|c| parse_id(id) != Some(c.id))
+            {
+                return rejected("stale_capture");
+            }
+            if self.recent.delete.is_some() || self.recent.delimiter.is_some() {
+                self.recent.clear();
+                self.last_commit = None;
+                return rejected("capture_transaction");
+            }
+        }
+        if self.recent.delimiter.is_some()
+            && !matches!(
+                &request,
+                RecentRequest::DelimiterAck { .. } | RecentRequest::IdleCommit
+            )
+        {
+            self.recent.clear();
+        }
+        if self.recent.delete.is_some()
+            && !matches!(
+                &request,
+                RecentRequest::DeleteAck { .. } | RecentRequest::IdleCommit
+            )
+        {
             self.recent.clear();
         }
         match request {
@@ -500,13 +631,39 @@ impl InputSession {
                 self.recent.clear();
                 RecentReply::Accepted
             }
+            RecentRequest::IdleCommit => {
+                // Idle IMK notifications must not destroy the original delimiter proof.
+                // An already acknowledged adjacent correction still settles its learning,
+                // preserving the established once-at-commit behavior.
+                if !self.recent_busy()
+                    && self.word.is_empty()
+                    && !self.is_converting()
+                    && self.recent.capture.is_none()
+                    && self
+                        .last_commit
+                        .as_ref()
+                        .is_some_and(|c| c.language != c.committed_as)
+                {
+                    self.close_flip_window();
+                }
+                RecentReply::Accepted
+            }
+            RecentRequest::DelimiterCancel => {
+                self.recent.clear();
+                self.last_commit = None;
+                RecentReply::Accepted
+            }
             _ if !self.recent.enabled => RecentReply::Disabled,
+            RecentRequest::CycleStatus | RecentRequest::CaptureMarkerRead { .. } => unreachable!(),
             RecentRequest::Capture => self.recent_capture(),
             RecentRequest::CaptureAck {
                 id,
                 stage,
                 observation,
             } => self.recent_capture_ack(&id, stage, observation),
+            RecentRequest::CaptureRetireMarker { id, observation } => {
+                self.recent_capture_retire_marker(&id, observation)
+            }
             RecentRequest::CaptureCommitted {
                 id,
                 moved_left,
@@ -517,6 +674,13 @@ impl InputSession {
             RecentRequest::LocalAck { id, observation } => self.recent_local_ack(&id, observation),
             RecentRequest::Prepare { action, snapshot } => self.recent_prepare(action, snapshot),
             RecentRequest::Ack { id, snapshot } => self.recent_ack(&id, snapshot),
+            RecentRequest::DelimiterRead { selected } => self.recent_delimiter_read(selected),
+            RecentRequest::DelimiterPrepare { observation, right } => {
+                self.recent_delimiter_prepare(observation, right)
+            }
+            RecentRequest::DelimiterAck { id, observation } => {
+                self.recent_delimiter_ack(&id, observation)
+            }
             RecentRequest::DeletePrepare { snapshot } => self.recent_delete_prepare(snapshot),
             RecentRequest::DeleteAck { id, snapshot } => self.recent_delete_ack(&id, snapshot),
         }
@@ -528,6 +692,7 @@ impl InputSession {
             || self.recent.pending.is_some()
             || self.recent.local.is_some()
             || self.recent.delete.is_some()
+            || self.recent.delimiter.is_some()
     }
 
     /// Same-field composition termination. False means historical termination is required
@@ -583,7 +748,7 @@ impl InputSession {
         // Ordinary insertion never rebases history. Keep only anchors wholly before it.
         self.recent
             .entries
-            .retain(|e| e.range.end().is_some_and(|end| end < location));
+            .retain(|e| e.segment.is_none() && e.range.end().is_some_and(|end| end < location));
         let left = if location == 0 {
             String::new()
         } else {
@@ -593,7 +758,13 @@ impl InputSession {
             }) else {
                 return;
             };
-            if utf16_len(&left) != 1 || !left.chars().next().is_some_and(boundary) {
+            // Rich-text clients can expose a leading BOM/zero-width no-break-space
+            // placeholder in the document coordinate domain. Preserve it as an exact
+            // witness only at offset zero; never treat an interior word joiner as a
+            // general token separator or remove it from native replacement ranges.
+            let leading_bom = location == 1 && left == "\u{feff}";
+            if utf16_len(&left) != 1 || (!leading_bom && !left.chars().next().is_some_and(boundary))
+            {
                 return;
             }
             left
@@ -666,6 +837,7 @@ impl InputSession {
             range,
             left: origin.left,
             boundary: expected.into(),
+            segment: None,
             baseline,
             language,
             ready: false,
@@ -818,6 +990,104 @@ impl InputSession {
         RecentReply::Accepted
     }
 
+    fn marker_retirement_candidate(&self, id: &str) -> Option<&Entry> {
+        let c = self.recent.capture.as_ref()?;
+        if !self.recent.enabled
+            || !self.policy.enabled
+            || self.paused
+            || self.recent_busy()
+            || !self.word.is_empty()
+            || self.is_converting()
+            || parse_id(id) != Some(c.id)
+            || c.stage != CaptureStage::Boundary
+            || c.flipped
+            || self.recent.entries.len() != 1
+        {
+            return None;
+        }
+        let e = self.recent.entry(c.occurrence)?;
+        let commit = self.last_commit.as_ref()?;
+        (e.range.location == 1
+            && e.range.length == utf16_len(&e.text) as i64
+            && e.left == "\u{feff}"
+            && e.boundary == " "
+            && e.segment.is_none()
+            && !e.ready
+            && c.text == e.text
+            && c.language == e.language
+            && commit.occurrence == Some(e.id)
+            && commit.location == 1
+            && commit.keys == e.keys
+            && commit.language == e.language
+            && commit.text.strip_suffix(' ') == Some(e.text.as_str())
+            && commit.boundary == e.boundary)
+            .then_some(e)
+    }
+
+    fn recent_capture_marker_read(&self, id: &str) -> RecentReply {
+        if !self.recent.enabled {
+            return RecentReply::Disabled;
+        }
+        let Some(e) = self.marker_retirement_candidate(id) else {
+            return RecentReply::None;
+        };
+        RecentReply::LocalTarget {
+            range: RecentRange {
+                location: 0,
+                length: (utf16_len(&e.text) + 1) as i64,
+            },
+        }
+    }
+
+    fn recent_capture_retire_marker(
+        &mut self,
+        id: &str,
+        observation: CaptureObservation,
+    ) -> RecentReply {
+        let Some(c) = &self.recent.capture else {
+            return rejected("stale_capture");
+        };
+        if parse_id(id) != Some(c.id) {
+            return rejected("stale_capture");
+        }
+        let occurrence = c.occurrence;
+        let valid = self.marker_retirement_candidate(id).is_some_and(|e| {
+            let expected = format!("{} ", e.text);
+            let expected_range = RecentRange {
+                location: 0,
+                length: utf16_len(&expected) as i64,
+            };
+            local_observation_valid(&observation)
+                && observation.range == expected_range
+                && observation.text == expected
+                && observation.selected
+                    == (RecentRange {
+                        location: expected_range.length,
+                        length: 0,
+                    })
+        });
+        if !valid {
+            // Only this receipt may retire its occurrence. Never finalize/learn or let
+            // the old adjacent echo later restore text whose location was not proved.
+            self.recent.fail_capture();
+            if self
+                .last_commit
+                .as_ref()
+                .is_some_and(|commit| commit.occurrence == Some(occurrence))
+            {
+                self.last_commit = None;
+            }
+            return rejected("capture_marker_mismatch");
+        }
+        let e = self.recent.entries.front_mut().unwrap();
+        e.range.location = 0;
+        e.left.clear();
+        self.last_commit.as_mut().unwrap().location = 0;
+        // Settle the same occurrence with the ordinary Boundary receipt. No other entry
+        // moves and this complete local read makes no claim about the document suffix.
+        self.recent_capture_ack(id, CaptureStage::Boundary, Some(observation))
+    }
+
     fn recent_capture_committed(
         &mut self,
         id: &str,
@@ -870,6 +1140,150 @@ impl InputSession {
         self.recent_capture_ack(id, CaptureStage::Boundary, Some(observation))
     }
 
+    fn delimiter_candidate(&self, selected: RecentRange) -> Option<&Entry> {
+        if !self.policy.enabled
+            || self.paused
+            || self.recent_busy()
+            || !self.word.is_empty()
+            || self.is_converting()
+            || selected.length != 0
+        {
+            return None;
+        }
+        let e = self.recent.entries.back()?;
+        // Historical equality is insufficient: this must still be the adjacent issued
+        // commit, not an arbitrary retained occurrence revisited later.
+        if self.last_commit.as_ref()?.occurrence != Some(e.id)
+            || e.boundary != " "
+            || e.segment.is_some()
+            || e.range.end()?.checked_add(1)? != selected.location
+            || (e.range.location != 0 && e.left.is_empty())
+        {
+            return None;
+        }
+        if !e.ready
+            && !self.recent.capture.as_ref().is_some_and(|c| {
+                c.occurrence == e.id && !c.flipped && c.text == e.text && c.language == e.language
+            })
+        {
+            return None;
+        }
+        Some(e)
+    }
+
+    fn recent_delimiter_read(&self, selected: RecentRange) -> RecentReply {
+        let Some(e) = self.delimiter_candidate(selected) else {
+            return RecentReply::None;
+        };
+        match local_extent(e) {
+            Some(range) => RecentReply::LocalTarget { range },
+            None => rejected("range_overflow"),
+        }
+    }
+
+    fn recent_delimiter_prepare(
+        &mut self,
+        observation: CaptureObservation,
+        right: Option<CaptureObservation>,
+    ) -> RecentReply {
+        let Some(e) = self.delimiter_candidate(observation.selected) else {
+            self.recent.clear();
+            self.last_commit = None;
+            return rejected("delimiter_preflight");
+        };
+        if !local_observation_valid(&observation)
+            || local_extent(e) != Some(observation.range)
+            || observation.text != format!("{}{} ", e.left, e.text)
+        {
+            self.recent.clear();
+            self.last_commit = None;
+            return rejected("delimiter_preflight");
+        }
+        // The optional wider read is a real suffix witness, never an EOF claim.
+        let witness = if let Some(o) = right {
+            let extra = o.range.length.checked_sub(observation.range.length);
+            if !local_observation_valid(&o)
+                || o.range.location != observation.range.location
+                || !matches!(extra, Some(1 | 2))
+                || o.selected != observation.selected
+                || !o.text.starts_with(&observation.text)
+            {
+                self.recent.clear();
+                self.last_commit = None;
+                return rejected("delimiter_right");
+            }
+            o.text[observation.text.len()..].to_owned()
+        } else {
+            String::new()
+        };
+        let occurrence = e.id;
+        self.last_commit = None;
+        if !self.recent.room(
+            observation.text.len() + witness.len(),
+            Some(occurrence),
+            false,
+        ) {
+            self.recent.clear();
+            return rejected("payload_limit");
+        }
+        let Some(id) = self.recent.id() else {
+            self.recent.clear();
+            return rejected("id_exhausted");
+        };
+        self.recent.capture = None;
+        self.recent.delimiter = Some(PendingDelimiter {
+            id,
+            occurrence,
+            before: observation,
+            right: witness,
+        });
+        RecentReply::DeleteReady { id: id.to_string() }
+    }
+
+    fn recent_delimiter_ack(
+        &mut self,
+        id: &str,
+        observation: Option<CaptureObservation>,
+    ) -> RecentReply {
+        let Some(p) = self.recent.delimiter.as_ref() else {
+            return rejected("stale_delimiter");
+        };
+        if parse_id(id) != Some(p.id) {
+            return rejected("stale_delimiter");
+        }
+        let Some(e) = self.recent.entry(p.occurrence) else {
+            self.recent.clear();
+            return rejected("stale_occurrence");
+        };
+        let expected = format!("{}{}{}", e.left, e.text, p.right);
+        let valid = observation.as_ref().is_some_and(|o| {
+            local_observation_valid(o)
+                && o.range
+                    == (RecentRange {
+                        location: p.before.range.location,
+                        length: utf16_len(&expected) as i64,
+                    })
+                && o.text == expected
+                && o.selected.location.checked_add(1) == Some(p.before.selected.location)
+        });
+        if !valid {
+            self.recent.clear();
+            return rejected("delimiter_postflight");
+        }
+        let p = self.recent.delimiter.take().unwrap();
+        let e = self
+            .recent
+            .entries
+            .iter_mut()
+            .find(|e| e.id == p.occurrence)
+            .unwrap();
+        e.boundary.clear();
+        e.segment = Some(OwnedSegment { right: p.right });
+        e.ready = true;
+        self.recent.origin = None;
+        RecentReply::Accepted
+    }
+
     fn local_candidate(&self, selected: RecentRange) -> Option<&Entry> {
         if selected.length != 0 || selected.end().is_none() {
             return None;
@@ -879,7 +1293,8 @@ impl InputSession {
                 return false;
             };
             e.ready
-                && !e.boundary.is_empty()
+                && (!e.boundary.is_empty() || e.segment.is_some())
+                && (e.segment.is_none() || selected.location == end)
                 && (e.range.location == 0 || !e.left.is_empty())
                 && e.range.location < selected.location
                 && (selected.location <= end
@@ -926,7 +1341,7 @@ impl InputSession {
         };
         if !local_observation_valid(&observation)
             || local_extent(e) != Some(observation.range)
-            || observation.text != format!("{}{}{}", e.left, e.text, e.boundary)
+            || observation.text != format!("{}{}{}", e.left, e.text, e.right())
         {
             self.recent.clear();
             return rejected("ownership_mismatch");
@@ -980,7 +1395,7 @@ impl InputSession {
         let Some(e) = self.recent.entry(p.occurrence) else {
             return rejected("stale_occurrence");
         };
-        let expected = format!("{}{}{}", e.left, p.text, e.boundary);
+        let expected = format!("{}{}{}", e.left, p.text, e.right());
         let expected_range = RecentRange {
             location: p.before.range.location,
             length: utf16_len(&expected) as i64,
@@ -1066,6 +1481,7 @@ impl InputSession {
         let caret = snapshot.selected.location;
         let Some(entry) = self.recent.entries.iter().find(|e| {
             e.ready
+                && e.segment.is_none()
                 && e.range.end().is_some_and(|end| {
                     end <= caret
                         && snapshot
@@ -1220,7 +1636,10 @@ impl InputSession {
             }
             let caret = snapshot.selected.location;
             let Some(e) = self.recent.entries.iter().find(|e| {
-                e.ready && e.range.location < caret && e.range.end().is_some_and(|end| caret <= end)
+                e.ready
+                    && e.segment.is_none()
+                    && e.range.location < caret
+                    && e.range.end().is_some_and(|end| caret <= end)
             }) else {
                 return RecentReply::None;
             };
@@ -1426,13 +1845,15 @@ fn local_observation_valid(o: &CaptureObservation) -> bool {
 }
 
 fn local_extent(e: &Entry) -> Option<RecentRange> {
-    if e.boundary.is_empty() || (e.range.location != 0 && e.left.is_empty()) {
+    if (e.boundary.is_empty() && e.segment.is_none())
+        || (e.range.location != 0 && e.left.is_empty())
+    {
         return None;
     }
     let location = e.range.location.checked_sub(utf16_len(&e.left) as i64)?;
     let length = (utf16_len(&e.left) as i64)
         .checked_add(e.range.length)?
-        .checked_add(utf16_len(&e.boundary) as i64)?;
+        .checked_add(utf16_len(e.right()) as i64)?;
     let range = RecentRange { location, length };
     range.end()?;
     Some(range)

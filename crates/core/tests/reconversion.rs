@@ -497,6 +497,902 @@ fn local_terminal_word_never_infers_end_of_document_from_a_short_read() {
     assert!(r.engine.pending().is_empty());
 }
 
+fn delimiter_ticket(r: &mut Rig, right_units: i64) -> (String, RecentRange) {
+    let RecentReply::LocalTarget { range: window } =
+        r.session.recent_request(RecentRequest::DelimiterRead {
+            selected: r.doc.selected,
+        })
+    else {
+        panic!("missing adjacent owned delimiter")
+    };
+    let before = r.doc.observe(window);
+    let right = (right_units > 0).then(|| {
+        r.doc
+            .observe(range(window.location, window.length + right_units))
+    });
+    let RecentReply::DeleteReady { id } =
+        r.session.recent_request(RecentRequest::DelimiterPrepare {
+            observation: before,
+            right,
+        })
+    else {
+        panic!("missing delimiter receipt")
+    };
+    (id, range(window.location, window.length - 1 + right_units))
+}
+
+#[test]
+fn leading_bom_is_an_exact_witness_not_a_general_word_boundary() {
+    let mut r = Rig::new();
+    r.doc.insert_text("\u{feff}", None);
+    r.word("gksrmf");
+    let caret = r.doc.selected.location;
+    let (id, window) = delimiter_ticket(&mut r, 0);
+    assert_eq!(window.location, 0);
+    r.doc.replace(range(caret - 1, 1), "", false);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DelimiterAck {
+            id,
+            observation: Some(r.doc.observe(window))
+        }),
+        RecentReply::Accepted
+    );
+    local_cycle(&mut r);
+    assert_eq!(r.doc.text, "\u{feff}gksrmf");
+    assert_eq!(r.doc.selected, range(7, 0));
+
+    for prefix in [
+        "x\u{feff}",
+        "\u{feff}\u{feff}",
+        "\u{200b}",
+        "x\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{2060}",
+        "\u{2063}",
+    ] {
+        let mut refused = Rig::new();
+        refused.doc.insert_text(prefix, None);
+        for ch in "gksrmf".chars() {
+            assert!(refused.session.handle(Key::Letter(ch), &mut refused.doc));
+        }
+        assert!(!refused
+            .session
+            .handle(Key::Printable(' '), &mut refused.doc));
+        assert_eq!(
+            refused.session.recent_request(RecentRequest::Capture),
+            RecentReply::None,
+            "{prefix:?}"
+        );
+        assert!(refused.engine.pending().is_empty());
+        assert!(refused.engine.learned().is_empty());
+    }
+}
+
+fn pending_marker_capture(r: &mut Rig, prefix: &str, acknowledge_word: bool) -> (String, String) {
+    r.doc.insert_text(prefix, None);
+    for ch in "gksrmf".chars() {
+        assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+    }
+    assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+    let RecentReply::Capture {
+        id,
+        occurrence,
+        range: word,
+        text,
+        stage,
+        ..
+    } = r.session.recent_request(RecentRequest::Capture)
+    else {
+        panic!("missing marker capture")
+    };
+    assert_eq!(word, range(1, 2));
+    assert_eq!(text, "한글");
+    assert_eq!(stage, CaptureStage::Word);
+    if acknowledge_word {
+        assert_eq!(r.capture(CaptureStage::Word), occurrence);
+    }
+    r.doc.insert_text(" ", None);
+    (id, occurrence)
+}
+
+fn retire_marker_observation(r: &mut Rig) -> CaptureObservation {
+    r.doc.replace(range(0, 1), "", false);
+    r.doc.selected = range(3, 0);
+    r.doc.observe(range(0, 3))
+}
+
+#[test]
+fn exact_leading_marker_retirement_preserves_normal_and_delimiter_local_cycles() {
+    for delimiter in [false, true] {
+        for suffix in ["", "tail🚀"] {
+            let mut r = Rig::new();
+            let (id, _) = pending_marker_capture(&mut r, "\u{feff}", true);
+            let pending = r.session.recent_request(RecentRequest::Capture);
+            assert_eq!(
+                r.session
+                    .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+                RecentReply::LocalTarget { range: range(0, 3) }
+            );
+            assert_eq!(r.session.recent_request(RecentRequest::Capture), pending);
+            let observation = retire_marker_observation(&mut r);
+            r.doc.text.push_str(suffix);
+            let before = r.doc.text.clone();
+            assert_eq!(
+                r.session
+                    .recent_request(RecentRequest::CaptureRetireMarker { id, observation }),
+                RecentReply::Accepted
+            );
+            assert_eq!(r.doc.text, before);
+            assert_eq!(r.doc.selected, range(3, 0));
+            assert_eq!(
+                r.session.recent_request(RecentRequest::Capture),
+                RecentReply::None
+            );
+            assert!(r.engine.pending().is_empty());
+            assert!(r.engine.learned().is_empty());
+            assert_eq!(local_window(&mut r), range(0, 3));
+            let space = if delimiter {
+                let (id, window) = delimiter_ticket(&mut r, 0);
+                r.doc.replace(range(2, 1), "", false); // The original real host Backspace.
+                assert_eq!(
+                    r.session.recent_request(RecentRequest::DelimiterAck {
+                        id,
+                        observation: Some(r.doc.observe(window)),
+                    }),
+                    RecentReply::Accepted
+                );
+                ""
+            } else {
+                assert!(!r.session.handle(Key::Left, &mut r.doc));
+                r.doc.selected = range(2, 0); // The original real host Left.
+                " "
+            };
+            local_cycle(&mut r);
+            assert_eq!(r.doc.text, format!("gksrmf{space}{suffix}"));
+            local_cycle(&mut r);
+            assert_eq!(r.doc.text, format!("한글{space}{suffix}"));
+            assert_eq!(r.doc.marked, None);
+        }
+    }
+}
+
+#[test]
+fn marker_retirement_preserves_adjacent_keys_language_and_occurrence() {
+    let mut r = Rig::new();
+    let (id, occurrence) = pending_marker_capture(&mut r, "\u{feff}", true);
+    let observation = retire_marker_observation(&mut r);
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker {
+                id: id.clone(),
+                observation: observation.clone(),
+            }),
+        RecentReply::Accepted
+    );
+    assert!(r.session.handle(Key::Cycle, &mut r.doc));
+    assert_eq!(r.doc.text, "gksrmf ");
+    let newer = r.session.recent_request(RecentRequest::Capture);
+    let RecentReply::Capture {
+        id: ref newer_id,
+        occurrence: ref same_occurrence,
+        range: word,
+        stage,
+        ..
+    } = newer
+    else {
+        panic!("missing adjacent flip receipt")
+    };
+    assert_ne!(*newer_id, id);
+    assert_eq!(*same_occurrence, occurrence);
+    assert_eq!(word, range(0, 6));
+    assert_eq!(stage, CaptureStage::Boundary);
+    assert!(matches!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker { id, observation }),
+        RecentReply::Rejected { .. }
+    ));
+    assert_eq!(r.session.recent_request(RecentRequest::Capture), newer);
+    assert!(r.engine.pending().is_empty());
+    assert!(r.engine.learned().is_empty());
+    assert_eq!(r.capture(CaptureStage::Boundary), occurrence);
+}
+
+#[test]
+fn marker_retirement_rejects_unacknowledged_word_and_non_marker_origin_without_learning() {
+    for (prefix, acknowledge_word) in [("\u{feff}", false), (" ", true), (".", true)] {
+        let mut r = Rig::new();
+        let (id, _) = pending_marker_capture(&mut r, prefix, acknowledge_word);
+        let pending = r.session.recent_request(RecentRequest::Capture);
+        assert_eq!(
+            r.session
+                .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+            RecentReply::None
+        );
+        assert_eq!(r.session.recent_request(RecentRequest::Capture), pending);
+        assert!(r.session.has_flip_window());
+        let observation = retire_marker_observation(&mut r);
+        let before = r.doc.text.clone();
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::CaptureRetireMarker { id, observation }),
+            RecentReply::Rejected { .. }
+        ));
+        assert_eq!(r.doc.text, before);
+        assert_eq!(
+            r.session.recent_request(RecentRequest::Capture),
+            RecentReply::None
+        );
+        assert!(!r.session.has_flip_window());
+        assert_eq!(
+            r.session.recent_request(RecentRequest::LocalRead {
+                selected: r.doc.selected,
+            }),
+            RecentReply::None
+        );
+        assert!(!r.session.handle(Key::Cycle, &mut r.doc));
+        assert_eq!(r.doc.text, before);
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn marker_retirement_requires_an_original_ascii_space_boundary() {
+    for boundary in ['!', '\u{3000}'] {
+        let mut r = Rig::new();
+        r.doc.insert_text("\u{feff}", None);
+        for ch in "gksrmf".chars() {
+            assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+        }
+        assert!(!r.session.handle(Key::Printable(boundary), &mut r.doc));
+        r.capture(CaptureStage::Word);
+        r.doc.insert_text(&boundary.to_string(), None);
+        let RecentReply::Capture { id, .. } = r.session.recent_request(RecentRequest::Capture)
+        else {
+            panic!("missing boundary capture")
+        };
+        let pending = r.session.recent_request(RecentRequest::Capture);
+        assert_eq!(
+            r.session
+                .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+            RecentReply::None
+        );
+        assert_eq!(r.session.recent_request(RecentRequest::Capture), pending);
+        let before = r.doc.text.clone();
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::CaptureRetireMarker {
+                    id,
+                    observation: CaptureObservation {
+                        range: range(0, 3),
+                        text: "한글 ".into(),
+                        selected: range(3, 0),
+                        marked: None,
+                    },
+                }),
+            RecentReply::Rejected { .. }
+        ));
+        assert_eq!(r.doc.text, before);
+        assert!(!r.session.has_flip_window());
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn marker_retirement_failed_evidence_retires_authority_and_cannot_resurrect_adjacent_echo() {
+    for failure in [
+        "incomplete",
+        "word",
+        "boundary",
+        "prefix",
+        "suffix",
+        "range",
+        "length",
+        "negative",
+        "overflow",
+        "caret",
+        "left",
+        "selection",
+        "mark",
+        "empty_mark",
+    ] {
+        let mut r = Rig::new();
+        let (id, _) = pending_marker_capture(&mut r, "\u{feff}", true);
+        let exact = retire_marker_observation(&mut r);
+        let mut observation = exact.clone();
+        match failure {
+            "incomplete" => {
+                observation.text = "한글".into();
+                observation.range.length = 2;
+                observation.selected = range(2, 0);
+            }
+            "word" => observation.text = "한굴 ".into(),
+            "boundary" => observation.text = "한글!".into(),
+            "prefix" => observation.text = "\u{feff}한글 ".into(),
+            "suffix" => observation.text = "한글 x".into(),
+            "range" => observation.range.location = 1,
+            "length" => observation.range.length = 4,
+            "negative" => observation.range.location = -1,
+            "overflow" => observation.range.location = i64::MAX,
+            "caret" => observation.selected = range(4, 0),
+            "left" => observation.selected = range(2, 0),
+            "selection" => observation.selected = range(2, 1),
+            "mark" => observation.marked = Some(range(0, 2)),
+            "empty_mark" => observation.marked = Some(range(3, 0)),
+            _ => unreachable!(),
+        }
+        let before = r.doc.text.clone();
+        assert!(
+            matches!(
+                r.session
+                    .recent_request(RecentRequest::CaptureRetireMarker {
+                        id: id.clone(),
+                        observation,
+                    }),
+                RecentReply::Rejected { .. }
+            ),
+            "{failure}"
+        );
+        assert_eq!(r.doc.text, before, "{failure}");
+        assert!(!r.session.has_flip_window(), "{failure}");
+        assert_eq!(
+            r.session.recent_request(RecentRequest::Capture),
+            RecentReply::None
+        );
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::CaptureRetireMarker {
+                    id,
+                    observation: exact,
+                }),
+            RecentReply::Rejected { .. }
+        ));
+        // Restore the old location/text/caret echo exactly: failed evidence must not
+        // leave the immediate window able to replace this now-unowned occurrence.
+        r.doc.replace(range(0, 0), "\u{feff}", false);
+        r.doc.selected = range(4, 0);
+        let echoed = r.doc.text.clone();
+        assert!(!r.session.handle(Key::Cycle, &mut r.doc), "{failure}");
+        assert_eq!(r.doc.text, echoed, "{failure}");
+        assert_eq!(r.doc.selected, range(4, 0));
+        assert_eq!(
+            r.session.recent_request(RecentRequest::LocalRead {
+                selected: r.doc.selected,
+            }),
+            RecentReply::None
+        );
+        assert!(r.engine.pending().is_empty(), "{failure}");
+        assert!(r.engine.learned().is_empty(), "{failure}");
+    }
+}
+
+#[test]
+fn stale_and_replayed_marker_ids_preserve_a_newer_valid_marker_capture() {
+    let mut r = Rig::new();
+    let (old_id, _) = pending_marker_capture(&mut r, "\u{feff}", true);
+    let old_observation = retire_marker_observation(&mut r);
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker {
+                id: old_id.clone(),
+                observation: old_observation.clone(),
+            }),
+        RecentReply::Accepted
+    );
+    r.session.recent_request(RecentRequest::Invalidate);
+    r.doc.replace(range(0, 3), "", false);
+    let (id, _) = pending_marker_capture(&mut r, "\u{feff}", true);
+    assert_ne!(id, old_id);
+    let exact = retire_marker_observation(&mut r);
+    let newer = r.session.recent_request(RecentRequest::Capture);
+    for stale in [old_id, "999999".into(), "0".into(), format!("0{id}")] {
+        assert_eq!(
+            r.session
+                .recent_request(RecentRequest::CaptureMarkerRead { id: stale.clone() }),
+            RecentReply::None
+        );
+        assert_eq!(r.session.recent_request(RecentRequest::Capture), newer);
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::CaptureRetireMarker {
+                    id: stale,
+                    observation: old_observation.clone(),
+                }),
+            RecentReply::Rejected { .. }
+        ));
+        assert_eq!(r.session.recent_request(RecentRequest::Capture), newer);
+        assert!(r.session.has_flip_window());
+        assert_eq!(r.doc.text, "한글 ");
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker {
+                id,
+                observation: exact,
+            }),
+        RecentReply::Accepted
+    );
+    local_cycle(&mut r);
+    assert_eq!(r.doc.text, "gksrmf ");
+}
+
+#[test]
+fn marker_read_is_disabled_or_read_only_even_during_native_delete_transactions() {
+    let mut disabled = Rig::new();
+    disabled
+        .session
+        .recent_request(RecentRequest::Enable { enabled: false });
+    assert_eq!(
+        disabled
+            .session
+            .recent_request(RecentRequest::CaptureMarkerRead { id: "2".into() }),
+        RecentReply::Disabled
+    );
+    assert!(disabled.engine.pending().is_empty());
+    for delimiter in [false, true] {
+        let mut r = Rig::new();
+        r.doc.insert_text("\u{feff}", None);
+        r.word("gksrmf");
+        let id = if delimiter {
+            delimiter_ticket(&mut r, 0).0
+        } else {
+            let RecentReply::DeleteReady { id } =
+                r.session.recent_request(RecentRequest::DeletePrepare {
+                    snapshot: r.doc.snapshot(),
+                })
+            else {
+                panic!("missing delete receipt")
+            };
+            id
+        };
+        assert_eq!(
+            r.session
+                .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+            RecentReply::None
+        );
+        assert!(r.session.recent_busy());
+        assert_eq!(r.doc.text, "\u{feff}한글 ");
+        r.doc.replace(range(3, 1), "", false);
+        let reply = if delimiter {
+            r.session.recent_request(RecentRequest::DelimiterAck {
+                id,
+                observation: Some(r.doc.observe(range(0, 3))),
+            })
+        } else {
+            r.session.recent_request(RecentRequest::DeleteAck {
+                id,
+                snapshot: Some(r.doc.snapshot()),
+            })
+        };
+        assert_eq!(reply, RecentReply::Accepted);
+        assert!(!r.session.recent_busy());
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn marker_retirement_refuses_a_flipped_capture_without_learning() {
+    let mut r = Rig::new();
+    pending_marker_capture(&mut r, "\u{feff}", true);
+    r.capture(CaptureStage::Boundary);
+    assert!(r.session.handle(Key::Cycle, &mut r.doc));
+    assert_eq!(r.doc.text, "\u{feff}gksrmf ");
+    let RecentReply::Capture { id, .. } = r.session.recent_request(RecentRequest::Capture) else {
+        panic!("missing flipped capture")
+    };
+    let pending = r.session.recent_request(RecentRequest::Capture);
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+        RecentReply::None
+    );
+    assert_eq!(r.session.recent_request(RecentRequest::Capture), pending);
+    assert!(matches!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker {
+                id,
+                observation: CaptureObservation {
+                    range: range(0, 7),
+                    text: "gksrmf ".into(),
+                    selected: range(7, 0),
+                    marked: None,
+                },
+            }),
+        RecentReply::Rejected { .. }
+    ));
+    assert!(!r.session.has_flip_window());
+    assert!(!r.session.handle(Key::Cycle, &mut r.doc));
+    assert_eq!(r.doc.text, "\u{feff}gksrmf ");
+    assert_eq!(
+        r.session.recent_request(RecentRequest::IdleCommit),
+        RecentReply::Accepted
+    );
+    assert!(r.engine.pending().is_empty());
+    assert!(r.engine.learned().is_empty());
+}
+
+#[test]
+fn marker_retirement_never_moves_an_older_entry_or_rebases_a_later_word() {
+    let mut r = Rig::new();
+    r.doc.insert_text("\u{feff}", None);
+    r.word("gksrmf");
+    for ch in "gksrmf".chars() {
+        assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+    }
+    assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+    r.capture(CaptureStage::Word);
+    r.doc.insert_text(" ", None);
+    let RecentReply::Capture { id, .. } = r.session.recent_request(RecentRequest::Capture) else {
+        panic!("missing later capture")
+    };
+    assert_eq!(
+        r.session
+            .recent_request(RecentRequest::CaptureMarkerRead { id: id.clone() }),
+        RecentReply::None
+    );
+    assert!(matches!(
+        r.session
+            .recent_request(RecentRequest::CaptureRetireMarker {
+                id,
+                observation: CaptureObservation {
+                    range: range(0, 3),
+                    text: "한글 ".into(),
+                    selected: range(3, 0),
+                    marked: None,
+                },
+            }),
+        RecentReply::Rejected { .. }
+    ));
+    assert_eq!(r.doc.text, "\u{feff}한글 한글 ");
+    assert!(!r.session.has_flip_window());
+    assert_eq!(
+        r.session.recent_request(RecentRequest::LocalRead {
+            selected: r.doc.selected
+        }),
+        RecentReply::None
+    );
+    assert!(r.engine.pending().is_empty());
+    assert!(r.engine.learned().is_empty());
+    r.doc.selected = range(3, 0);
+    assert_eq!(local_window(&mut r), range(0, 4));
+    local_cycle(&mut r);
+    assert_eq!(r.doc.text, "\u{feff}gksrmf 한글 ");
+}
+
+#[test]
+fn stale_marker_request_cannot_cancel_a_newer_delete_or_delimiter_transaction() {
+    for delimiter in [false, true] {
+        let mut r = Rig::new();
+        r.doc.insert_text("\u{feff}", None);
+        r.word("gksrmf");
+        let id = if delimiter {
+            delimiter_ticket(&mut r, 0).0
+        } else {
+            let RecentReply::DeleteReady { id } =
+                r.session.recent_request(RecentRequest::DeletePrepare {
+                    snapshot: r.doc.snapshot(),
+                })
+            else {
+                panic!("missing delete receipt")
+            };
+            id
+        };
+        let before = r.doc.text.clone();
+        let had_flip = r.session.has_flip_window();
+        assert!(matches!(
+            r.session
+                .recent_request(RecentRequest::CaptureRetireMarker {
+                    id: "999999".into(),
+                    observation: CaptureObservation {
+                        range: range(0, 3),
+                        text: "한글 ".into(),
+                        selected: range(3, 0),
+                        marked: None,
+                    },
+                }),
+            RecentReply::Rejected { .. }
+        ));
+        assert!(
+            r.session.recent_busy(),
+            "the newer deletion receipt remains pending"
+        );
+        assert_eq!(r.session.has_flip_window(), had_flip);
+        r.doc.replace(range(3, 1), "", false);
+        let reply = if delimiter {
+            r.session.recent_request(RecentRequest::DelimiterAck {
+                id,
+                observation: Some(r.doc.observe(range(0, 3))),
+            })
+        } else {
+            r.session.recent_request(RecentRequest::DeleteAck {
+                id,
+                snapshot: Some(r.doc.snapshot()),
+            })
+        };
+        assert_eq!(reply, RecentReply::Accepted);
+        assert!(!r.session.recent_busy());
+        assert_eq!(before, "\u{feff}한글 ");
+        assert_eq!(r.doc.text, "\u{feff}한글");
+        assert!(!r.session.handle(Key::Cycle, &mut r.doc));
+        assert!(r.engine.pending().is_empty());
+        assert!(r.engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn owned_segment_requires_verified_adjacent_delimiter_and_never_claims_a_boundary() {
+    for pending_capture in [false, true] {
+        for (suffix, right_units) in [("tail🚀", 0), ("tail🚀", 1), ("🚀tail", 2), ("", 0)] {
+            let mut r = Rig::new();
+            r.doc.insert_text("앞😀 ", None);
+            if pending_capture {
+                for ch in "gksrmf".chars() {
+                    r.session.handle(Key::Letter(ch), &mut r.doc);
+                }
+                assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+                r.doc.insert_text(" ", None);
+            } else {
+                r.word("gksrmf");
+            }
+            // The suffix is real, but an unavailable optional read is not EOF.
+            r.doc.text.push_str(suffix);
+            let caret = r.doc.selected.location;
+            let (id, after_window) = delimiter_ticket(&mut r, right_units);
+            assert_eq!(
+                r.session.recent_request(RecentRequest::CycleStatus),
+                RecentReply::Accepted
+            );
+            r.doc.replace(range(caret - 1, 1), "", false); // Original host Backspace only.
+            let receipt = r.doc.observe(after_window);
+            assert_eq!(
+                r.session.recent_request(RecentRequest::DelimiterAck {
+                    id: id.clone(),
+                    observation: Some(receipt.clone()),
+                }),
+                RecentReply::Accepted
+            );
+            assert!(matches!(
+                r.session.recent_request(RecentRequest::DelimiterAck {
+                    id,
+                    observation: Some(receipt),
+                }),
+                RecentReply::Rejected { .. }
+            ));
+            assert_eq!(local_window(&mut r), after_window);
+            assert_eq!(
+                r.prepare(RecentAction::Cycle),
+                RecentReply::None,
+                "segment never authorizes marked whole-word reopening, even at actual EOF"
+            );
+            local_cycle(&mut r);
+            assert_eq!(r.doc.text, format!("앞😀 gksrmf{suffix}"));
+            assert_eq!(r.doc.marked, None);
+            let learned = r.engine.pending();
+            assert_eq!(learned.get("gksrmf"), Some(&Language::English));
+            for _ in 0..6 {
+                local_cycle(&mut r);
+                assert_eq!(r.engine.pending(), learned);
+            }
+        }
+    }
+}
+
+#[test]
+fn delimiter_preflight_refuses_selection_changed_prefix_word_and_unowned_occurrences() {
+    for failure in [
+        "prefix",
+        "word",
+        "space",
+        "selection",
+        "caret",
+        "mark",
+        "extent",
+        "right",
+    ] {
+        let mut r = Rig::new();
+        r.doc.insert_text("😀 ", None);
+        r.word("gksrmf");
+        r.doc.text.push('x');
+        let window = local_window(&mut r);
+        let mut observation = r.doc.observe(window);
+        let mut right = None;
+        match failure {
+            "prefix" => observation.text = format!("!{}", &observation.text[1..]),
+            "word" => observation.text = " 한굴 ".into(),
+            "space" => observation.text = " 한글!".into(),
+            "selection" => observation.selected.length = 1,
+            "caret" => observation.selected.location -= 1,
+            "mark" => observation.marked = Some(range(3, 2)),
+            "extent" => observation.range.length -= 1,
+            "right" => {
+                let mut o = r.doc.observe(range(window.location, window.length + 1));
+                o.text = " 한굴 x".into();
+                right = Some(o);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                r.session
+                    .recent_request(RecentRequest::DelimiterPrepare { observation, right }),
+                RecentReply::Rejected { .. }
+            ),
+            "{failure}"
+        );
+        assert_eq!(
+            r.session.recent_request(RecentRequest::LocalRead {
+                selected: r.doc.selected
+            }),
+            RecentReply::None
+        );
+        assert!(
+            !r.session.has_flip_window(),
+            "refused delimiter attempt: {failure}"
+        );
+        let old_text = r.doc.text.clone();
+        let old_caret = r.doc.selected;
+        assert!(
+            !r.session.handle(Key::Cycle, &mut r.doc),
+            "old echo must not revive {failure}"
+        );
+        assert_eq!(r.doc.text, old_text);
+        assert_eq!(r.doc.selected, old_caret);
+        assert!(r.engine.pending().is_empty());
+    }
+    let mut cancelled = Rig::new();
+    cancelled.word("gksrmf");
+    assert!(cancelled.session.has_flip_window());
+    assert_eq!(
+        cancelled
+            .session
+            .recent_request(RecentRequest::DelimiterCancel),
+        RecentReply::Accepted
+    );
+    assert!(!cancelled.session.has_flip_window());
+    assert!(!cancelled.session.handle(Key::Cycle, &mut cancelled.doc));
+    assert_eq!(cancelled.doc.text, "한글 ");
+    assert!(cancelled.engine.pending().is_empty());
+
+    let mut r = Rig::new();
+    r.word("gksrmf");
+    r.session.handle(Key::Right, &mut r.doc); // Adjacent commit retired, even if caret echoes match.
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DelimiterRead {
+            selected: r.doc.selected
+        }),
+        RecentReply::None
+    );
+    // Full-extent deletion may produce empty boundary history; it gets no local exemption.
+    owned_backspace(&mut r, 1);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::LocalRead {
+            selected: r.doc.selected
+        }),
+        RecentReply::None
+    );
+}
+
+#[test]
+fn delimiter_postflight_refuses_ambiguous_edits_and_cannot_resurrect_a_retired_segment() {
+    for failure in [
+        "prefix",
+        "word",
+        "right",
+        "caret",
+        "selection",
+        "mark",
+        "null",
+        "invalidate",
+        "second delete",
+    ] {
+        let mut r = Rig::new();
+        r.doc.insert_text("😀 ", None);
+        r.word("gksrmf");
+        r.doc.text.push_str("tail");
+        let caret = r.doc.selected.location;
+        let (id, window) = delimiter_ticket(&mut r, 1);
+        r.doc.replace(range(caret - 1, 1), "", false);
+        let mut observation = r.doc.observe(window);
+        match failure {
+            "prefix" => observation.text = "!한글t".into(),
+            "word" => observation.text = " 한굴t".into(),
+            "right" => observation.text = " 한글x".into(),
+            "caret" => observation.selected.location += 1,
+            "selection" => observation.selected.length = 1,
+            "mark" => observation.marked = Some(range(3, 2)),
+            "invalidate" => {
+                r.session.recent_request(RecentRequest::Invalidate);
+            }
+            "second delete" => {
+                // A distinct deletion request retires the immutable delimiter proposal.
+                r.session.recent_request(RecentRequest::DeletePrepare {
+                    snapshot: r.doc.snapshot(),
+                });
+            }
+            _ => {}
+        }
+        assert!(
+            matches!(
+                r.session.recent_request(RecentRequest::DelimiterAck {
+                    id: id.clone(),
+                    observation: (failure != "null").then_some(observation),
+                }),
+                RecentReply::Rejected { .. }
+            ),
+            "{failure}"
+        );
+        assert!(matches!(
+            r.session.recent_request(RecentRequest::DelimiterAck {
+                id,
+                observation: Some(r.doc.observe(window)),
+            }),
+            RecentReply::Rejected { .. }
+        ));
+        assert_eq!(
+            r.session.recent_request(RecentRequest::LocalRead {
+                selected: r.doc.selected
+            }),
+            RecentReply::None
+        );
+        assert!(r.engine.pending().is_empty());
+    }
+}
+
+#[test]
+fn cycle_status_is_policy_only_and_does_not_consume_any_receipt() {
+    let mut r = Rig::new();
+    r.session
+        .recent_request(RecentRequest::Enable { enabled: false });
+    assert_eq!(
+        r.session.recent_request(RecentRequest::CycleStatus),
+        RecentReply::Accepted,
+        "no document access still reserves current-composition and idle commands"
+    );
+    r.session.toggle_pause(&mut r.doc);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::CycleStatus),
+        RecentReply::Disabled
+    );
+    r.session.toggle_pause(&mut r.doc);
+    r.session
+        .recent_request(RecentRequest::Enable { enabled: true });
+    r.word("gksrmf");
+    let (id, window) = delimiter_ticket(&mut r, 0);
+    for _ in 0..3 {
+        assert_eq!(
+            r.session.recent_request(RecentRequest::CycleStatus),
+            RecentReply::Accepted
+        );
+    }
+    let caret = r.doc.selected.location;
+    r.doc.replace(range(caret - 1, 1), "", false);
+    assert_eq!(
+        r.session.recent_request(RecentRequest::DelimiterAck {
+            id,
+            observation: Some(r.doc.observe(window)),
+        }),
+        RecentReply::Accepted
+    );
+    let policies = AppPolicies::new([(
+        "disabled".into(),
+        tacit_core::store::policy::Override {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )]);
+    r.session = InputSession::new(r.engine.clone(), policies, true);
+    r.session.activate(Some("disabled"));
+    assert_eq!(
+        r.session.recent_request(RecentRequest::CycleStatus),
+        RecentReply::Disabled
+    );
+}
+
 fn range_with_boundary(r: RecentRange, boundary: &str, stage: CaptureStage) -> RecentRange {
     range(
         r.location,
@@ -2281,6 +3177,73 @@ fn idle_open_honors_escape_policy_but_cycle_opens_and_then_cycles() {
 
 #[test]
 fn tagged_json_roundtrips_and_rejects_unknown_fields() {
+    for request in [
+        RecentRequest::CycleStatus,
+        RecentRequest::CaptureMarkerRead { id: "2".into() },
+        RecentRequest::CaptureRetireMarker {
+            id: "2".into(),
+            observation: CaptureObservation {
+                range: range(0, 3),
+                text: "한글 ".into(),
+                selected: range(3, 0),
+                marked: None,
+            },
+        },
+        RecentRequest::DelimiterRead {
+            selected: range(3, 0),
+        },
+        RecentRequest::DelimiterPrepare {
+            observation: CaptureObservation {
+                range: range(0, 3),
+                text: "한글 ".into(),
+                selected: range(3, 0),
+                marked: None,
+            },
+            right: None,
+        },
+        RecentRequest::DelimiterAck {
+            id: "3".into(),
+            observation: None,
+        },
+    ] {
+        let mut json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RecentRequest>(json.clone()).unwrap(),
+            request
+        );
+        json["extra"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<RecentRequest>(json).is_err());
+    }
+    assert_eq!(
+        serde_json::to_value(RecentRequest::CaptureMarkerRead { id: "2".into() }).unwrap()["type"],
+        "capture_marker_read"
+    );
+    assert_eq!(
+        serde_json::to_value(RecentRequest::CaptureRetireMarker {
+            id: "2".into(),
+            observation: CaptureObservation {
+                range: range(0, 3),
+                text: "한글 ".into(),
+                selected: range(3, 0),
+                marked: None,
+            },
+        })
+        .unwrap()["type"],
+        "capture_retire_marker"
+    );
+    for json in [
+        r#"{"type":"capture_marker_read","id":"2","extra":true}"#,
+        r#"{"type":"capture_marker_read"}"#,
+        r#"{"type":"capture_marker_read","id":2}"#,
+        r#"{"type":"capture_retire_marker","id":"2"}"#,
+        r#"{"type":"capture_retire_marker","id":"2","observation":null}"#,
+        r#"{"type":"capture_retire_marker","id":2,"observation":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<RecentRequest>(json).is_err(),
+            "{json}"
+        );
+    }
     let request = RecentRequest::Prepare {
         action: RecentAction::Open,
         snapshot: Snapshot {
