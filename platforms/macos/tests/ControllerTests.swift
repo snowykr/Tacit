@@ -6,6 +6,18 @@ private final class TestTacitController: TacitController {
     var simulatedSecureInputEnabled = false
     var capturesReconversionTimers = false
     var reconversionTimers: [(TimeInterval, () -> Void)] = []
+    var committedTextReader: (any CommittedTextReader)?
+    var captureReaderCallback: (() -> Void)?
+    var capturedReaderBundles: [String] = []
+
+    override func captureCommittedTextReader(expectedBundle: String) -> (any CommittedTextReader)? {
+        // Tests never ask the host's AX/TCC state, including when no reader is injected.
+        capturedReaderBundles.append(expectedBundle)
+        let callback = captureReaderCallback
+        captureReaderCallback = nil
+        callback?()
+        return committedTextReader
+    }
 
     override func scheduleReconversionRead(after delay: TimeInterval, _ action: @escaping () -> Void) {
         if capturesReconversionTimers { reconversionTimers.append((delay, action)) }
@@ -28,6 +40,44 @@ private final class TestTacitController: TacitController {
 
     override func secureInputEnabled() -> Bool {
         simulatedSecureInputEnabled
+    }
+}
+
+/// Reads the real simulated host, independently of frozen IMK protocol echoes.
+private final class RecordingCommittedTextReader: CommittedTextReader {
+    private let client: RecordingClient
+    var available = true // Models original focus/process identity validation rejecting the field.
+    var textAvailable = true
+    var snapshotText: String?
+    var snapshotSelection: NSRange?
+    var maximumReadLength: Int?
+    var readCallback: (() -> Void)?
+    var stringCallback: ((NSRange) -> Void)?
+    private(set) var selectionReads = 0
+    private(set) var stringReads = 0
+
+    init(_ client: RecordingClient) {
+        self.client = client
+    }
+
+    func selectedRange() -> NSRange? {
+        selectionReads += 1
+        let callback = readCallback
+        readCallback = nil
+        callback?()
+        return available ? (snapshotSelection ?? client.nativeSelection) : nil
+    }
+
+    func string(in range: NSRange) -> String? {
+        stringReads += 1
+        let callback = stringCallback
+        stringCallback = nil
+        callback?(range)
+        let text = (snapshotText ?? client.documentText) as NSString
+        guard available, textAvailable, RecentRange(range) != nil, range.length <= 4098,
+              maximumReadLength.map({ range.length <= $0 }) ?? true,
+              range.location <= text.length, range.length <= text.length - range.location else { return nil }
+        return text.substring(with: range)
     }
 }
 
@@ -115,7 +165,29 @@ struct ControllerTests {
             ("local_refusals", testLocalRefusals),
             ("local_delayed_receipt_repeat", testLocalDelayedReceiptAndRepeat),
             ("local_foreign_then_old_receipt", testLocalForeignThenOldReceipt),
-            ("local_receipt_ordinary_input", testLocalReceiptOrdinaryInput)
+            ("local_receipt_ordinary_input", testLocalReceiptOrdinaryInput),
+            ("local_delimiter_continuation", testLocalDelimiterContinuation),
+            ("leading_marker_retirement", testLeadingMarkerRetirement),
+            ("local_delimiter_stale_snapshot", testLocalDelimiterStaleSnapshot),
+            ("ax_delimiter_stale_native", testAXDelimiterStaleNative),
+            ("ax_navigation_stale_native", testAXNavigationStaleNative),
+            ("ax_bound_held_cycle", testAXBoundHeldCycle),
+            ("ax_delimiter_variants", testAXDelimiterVariants),
+            ("ax_bound_refusals", testAXBoundRefusals),
+            ("ax_binding_refusals", testAXBindingRefusals),
+            ("ax_ack_learning", testAXAckLearning),
+            ("ax_ack_refusals", testAXAckRefusals),
+            ("ax_unbound_older_history", testAXUnboundOlderHistory),
+            ("ax_expiry_second_backspace", testAXExpiryAndSecondBackspace),
+            ("ax_reentrancy", testAXReentrancy),
+            ("local_delimiter_refusals", testLocalDelimiterRefusals),
+            ("local_delimiter_interruptions", testLocalDelimiterInterruptions),
+            ("local_delimiter_second_backspace", testLocalDelimiterSecondBackspace),
+            ("explicit_no_document_access", testExplicitNoDocumentAccess),
+            ("delimiter_idle_commit", testDelimiterIdleCommit),
+            ("delimiter_refused_old_echo", testDelimiterRefusedOldEcho),
+            ("delimiter_foreign_surrogate", testDelimiterForeignSurrogate),
+            ("segment_nested_receipt", testSegmentNestedReceipt)
         ]
         let filter = environment["TACIT_TEST_FILTER"]
         precondition(filter == nil || cases.contains { $0.0 == filter }, "unknown TACIT_TEST_FILTER")
@@ -2786,7 +2858,8 @@ struct ControllerTests {
     }
 
     private static func localFixture(keys: String = "gksrmf", prefix: String = "", suffix: String = "",
-                                     delayed: Bool = false) -> (RecordingClient, TestTacitController) {
+                                     delayed: Bool = false,
+                                     configure: ((RecordingClient, TestTacitController) -> Void)? = nil) -> (RecordingClient, TestTacitController) {
         if FileManager.default.fileExists(atPath: localLexicon.path) { try! FileManager.default.removeItem(at: localLexicon) }
         let client = RecordingClient(text: prefix + suffix)
         client.setConformingRangeReadEchoes(true)
@@ -2794,6 +2867,7 @@ struct ControllerTests {
         client.setSelection(NSRange(location: prefix.utf16.count, length: 0))
         let controller = makeController(client)
         controller.capturesReconversionTimers = true
+        configure?(client, controller)
         controller.activateServer(client)
         for key in keys { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
         // The native word insertion has issued, but the immediate receipt is partial.
@@ -2827,7 +2901,7 @@ struct ControllerTests {
         let client = RecordingClient(text: "")
         let controller = makeController(client)
         controller.activateServer(client)
-        precondition(!explicitCycle(client, controller), "no word passes ShiftSpace to host")
+        precondition(explicitCycle(client, controller), "enabled no-target ShiftSpace is reserved without inserting Space")
         precondition(press(" ", keyCode: 49, controller: controller, client: client, modifiers: .option))
         precondition(!explicitCycle(client, controller), "paused input passes ShiftSpace to host")
         precondition(client.insertTextCallCount == 0 && client.setMarkedTextCallCount == 0)
@@ -3012,6 +3086,822 @@ struct ControllerTests {
             precondition(localLearning() == nil)
             if synchronous { precondition(client.documentText == "gksrmfx ") }
         }
+    }
+
+    private static func testLeadingMarkerRetirement() {
+        func removeLeadingMarker(_ client: RecordingClient) {
+            let caret = client.nativeSelection.location
+            client.setSelection(NSRange(location: 0, length: 1))
+            client.typeText("")
+            client.setSelection(NSRange(location: caret - 1, length: 0))
+        }
+        for action in ["cycle", "left", "delete", "stale-delete"] {
+            let (client, controller) = localFixture(prefix: "\u{feff}")
+            removeLeadingMarker(client) // Observed host normalization after Space, not an IME edit.
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            if action == "delete" || action == "stale-delete" {
+                precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                precondition(client.documentText == "한글 ", "receipt retirement never deletes text")
+                precondition(client.insertTextCallCount == inserts)
+                if action == "delete" { hostBackspace(client) }
+            } else if action == "left" {
+                precondition(!press("", keyCode: 123, controller: controller, client: client))
+                client.setSelection(NSRange(location: 2, length: 0))
+            }
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            if action == "stale-delete" {
+                precondition(client.documentText == "한글 " && client.insertTextCallCount == inserts,
+                             "old word+Space/caret cannot acknowledge deletion or authorize a segment")
+                precondition(localLearning() == nil)
+                precondition(explicitCycle(client, controller))
+                precondition(client.documentText == "한글 " && client.insertTextCallCount == inserts)
+            } else {
+                precondition(client.documentText == "gksrmf" + (action == "delete" ? "" : " "))
+                expectRange(client.nativeSelection, NSRange(location: 6, length: 0), "retired marker keeps actual word coordinates")
+                precondition(client.insertTextCallCount == inserts + 1)
+                precondition(explicitCycle(client, controller))
+                controller.drainReconversionTimers()
+                precondition(client.documentText == "한글" + (action == "delete" ? "" : " "))
+            }
+            precondition(client.setMarkedTextCallCount == marks)
+        }
+        do {
+            let (client, controller) = localFixture(prefix: " ")
+            removeLeadingMarker(client) // A removed ordinary prefix is not the observed FEFF transition.
+            let inserts = client.insertTextCallCount
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "한글 " && client.insertTextCallCount == inserts)
+            precondition(localLearning() == nil)
+        }
+        do {
+            let (client, controller) = localFixture(prefix: "\u{feff}")
+            removeLeadingMarker(client)
+            let inserts = client.insertTextCallCount, reads = client.stringFromRangeReadCount
+            var foreign = false
+            func observe() {
+                if client.stringFromRangeReadCount == reads + 1 && !foreign {
+                    foreign = true
+                    client.setSelection(NSRange(location: 0, length: 1)); client.typeText("X")
+                    client.setSelection(NSRange(location: 3, length: 0))
+                } else if client.stringFromRangeReadCount >= reads + 2 {
+                    client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count))
+                    client.typeText("한글 ")
+                }
+                client.setReadCallback { observe() }
+            }
+            client.setReadCallback { observe() }
+            precondition(explicitCycle(client, controller))
+            client.setReadCallback(nil)
+            precondition(foreign, "must expose a foreign positive marker-retirement read")
+            client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count)); client.typeText("한글 ")
+            controller.drainReconversionTimers()
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "한글 " && client.insertTextCallCount == inserts)
+            precondition(localLearning() == nil, "matching old echo cannot revive rejected marker authority")
+        }
+        do {
+            let (client, controller) = localFixture(prefix: "\u{feff}")
+            removeLeadingMarker(client)
+            let inserts = client.insertTextCallCount
+            var interrupted = false
+            client.setReadCallback {
+                interrupted = true
+                precondition(!press("x", keyCode: 0, controller: controller, client: client))
+                client.typeText("x")
+            }
+            precondition(explicitCycle(client, controller))
+            client.setReadCallback(nil)
+            controller.drainReconversionTimers()
+            precondition(interrupted && client.documentText == "한글 x" && client.insertTextCallCount == inserts)
+            precondition(localLearning() == nil)
+            precondition(press("g", keyCode: 0, controller: controller, client: client), "interruption cannot strand a busy receipt")
+        }
+    }
+
+    private static func testLocalDelimiterContinuation() {
+        for deleting in [false, true] {
+            let (client, controller) = localFixture(prefix: "\u{feff}")
+            let marks = client.setMarkedTextCallCount
+            if deleting {
+                precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                hostBackspace(client)
+            } else {
+                precondition(!press("", keyCode: 123, controller: controller, client: client))
+                client.setSelection(NSRange(location: 3, length: 0))
+            }
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "\u{feff}gksrmf" + (deleting ? "" : " "),
+                         "leading native marker remains an exact witness, not part of the replaced word")
+            precondition(client.setMarkedTextCallCount == marks)
+        }
+        for delayed in [false, true] {
+            for queued in [false, true] {
+                for (keys, word, alternative, suffix) in [
+                    ("gksrmf", "한글", "gksrmf", "tail🚀"),
+                    ("hello", "hello", "ㅗ디ㅣㅐ", "🚀tail"),
+                    ("dkssud", "안녕", "dkssud", "")
+                ] {
+                    let prefix = "앞😀 "
+                    let (client, controller) = localFixture(keys: keys, prefix: prefix, suffix: suffix, delayed: delayed)
+                    let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                    precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                    precondition(client.documentText == prefix + word + " " + suffix,
+                                 "preflight never deletes natively or resumes marked composition")
+                    precondition(client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks)
+                    hostBackspace(client)
+                    precondition(client.documentText == prefix + word + suffix)
+                    if queued { precondition(explicitCycle(client, controller)) }
+                    else { controller.drainReconversionTimers(); precondition(explicitCycle(client, controller)) }
+                    controller.drainReconversionTimers()
+                    precondition(client.documentText == prefix + alternative + suffix)
+                    precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks,
+                                 "exactly one word-only insertion; original Backspace was host-owned")
+                    expectRange(client.nativeSelection,
+                                NSRange(location: prefix.utf16.count + alternative.utf16.count, length: 0),
+                                "segment receipt keeps actual document caret")
+                    precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+                    let learned = localLearning()
+                    for _ in 0..<6 { precondition(explicitCycle(client, controller)) }
+                    precondition(localLearning() == learned, "segment uses one learning example per original occurrence")
+                    precondition(client.documentText == prefix + alternative + suffix)
+                }
+            }
+        }
+        do {
+            let (client, controller) = localFixture(suffix: "tail")
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            precondition(explicitCycle(client, controller))
+            controller.fireReconversionTimer() // Old echo is not a positive deletion receipt.
+            precondition(client.documentText == "한글 tail" && client.insertTextCallCount == inserts)
+            hostBackspace(client)
+            controller.drainReconversionTimers() // The bounded 200ms receipt now proves deletion.
+            precondition(client.documentText == "gksrmftail" && client.insertTextCallCount == inserts + 1)
+            precondition(client.setMarkedTextCallCount == marks)
+        }
+        // Lack of a settled or synchronously readable issued word+Space is not permission
+        // to resurrect it after the host deletes. Refusal still reserves the explicit chord.
+        let (client, controller) = localFixture(delayed: true)
+        client.setPartialDocumentReads(true)
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        hostBackspace(client)
+        client.setPartialDocumentReads(false)
+        let text = client.documentText, inserts = client.insertTextCallCount
+        precondition(explicitCycle(client, controller))
+        controller.drainReconversionTimers()
+        precondition(client.documentText == text && client.insertTextCallCount == inserts)
+        precondition(localLearning() == nil)
+    }
+
+    private static func testAXDelimiterStaleNative() {
+        let (client, controller) = localFixture { client, controller in
+            controller.committedTextReader = RecordingCommittedTextReader(client)
+        }
+        controller.drainReconversionTimers()
+        let oldText = client.documentText, oldCaret = client.nativeSelection
+        precondition(oldText == "한글 " && oldCaret == NSRange(location: 3, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client),
+                     "the original plain Backspace must be forwarded once")
+        precondition(client.documentText == oldText && client.insertTextCallCount == inserts &&
+                     client.setMarkedTextCallCount == marks, "delimiter preflight cannot mutate the host")
+        precondition(controller.reconversionTimers.first?.0 == 0.050)
+        client.setReadbackText(oldText, selection: oldCaret)
+        hostBackspace(client)
+        precondition(client.documentText == "한글" && client.nativeSelection == NSRange(location: 2, length: 0))
+        precondition(client.selectedRange() == oldCaret, "IMK selection remains stale after actual host deletion")
+        var actual = NSRange(location: NSNotFound, length: NSNotFound)
+        let oldRange = NSRange(location: 0, length: oldText.utf16.count)
+        precondition(client.string(from: oldRange, actualRange: &actual) == oldText && actual == oldRange,
+                     "IMK text remains frozen at word plus Space")
+        precondition(controller.committedTextReader?.selectedRange() == NSRange(location: 2, length: 0) &&
+                     controller.committedTextReader?.string(in: NSRange(location: 0, length: 2)) == "한글",
+                     "the independent committed reader observes actual host text/caret, not frozen IMK echoes")
+        precondition(explicitCycle(client, controller), "queue explicit intent while deletion receipt is pending")
+        controller.drainReconversionTimers()
+        precondition(client.documentText == "gksrmf",
+                     "independent committed readback must authorize the successful word-only replacement")
+        precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks,
+                     "exactly one committed insertText, no marked-text reopen and no extra Space")
+        expectRange(client.nativeSelection, NSRange(location: 6, length: 0), "replacement ends at the real word caret")
+        precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+    }
+
+    private static func axFixture(keys: String = "gksrmf", prefix: String = "", suffix: String = "",
+                                  delayed: Bool = false) -> (RecordingClient, TestTacitController, RecordingCommittedTextReader) {
+        var reader: RecordingCommittedTextReader!
+        let (client, controller) = localFixture(keys: keys, prefix: prefix, suffix: suffix, delayed: delayed) { client, controller in
+            reader = RecordingCommittedTextReader(client)
+            controller.committedTextReader = reader
+        }
+        precondition(controller.capturedReaderBundles == ["org.tacit.tests.client"],
+                     "capture uses the original full native bundle once, before original marking")
+        precondition(reader.selectionReads == 0 && reader.stringReads == 0,
+                     "first-mark capture is metadata-only; no committed AX text or caret reads")
+        return (client, controller, reader)
+    }
+
+    private static func testAXNavigationStaleNative() {
+        for delayed in [false, true] {
+            for settled in [false, true] {
+                let prefix = "앞😀 ", suffix = "뒤🚀tail"
+                let (client, controller, _) = axFixture(prefix: prefix, suffix: suffix, delayed: delayed)
+                if settled { controller.drainReconversionTimers() }
+                let text = client.documentText, caret = client.nativeSelection
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                precondition(!press("", keyCode: 123, controller: controller, client: client),
+                             "both ordinary and delayed-capture Left branches forward the original event")
+                client.setReadbackText(text, selection: caret)
+                client.setSelection(NSRange(location: caret.location - 1, length: 0))
+                precondition(client.selectedRange() == caret)
+                precondition(explicitCycle(client, controller))
+                controller.drainReconversionTimers()
+                precondition(client.documentText == prefix + "gksrmf " + suffix)
+                precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks)
+                precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+                expectRange(client.nativeSelection, NSRange(location: prefix.utf16.count + 6, length: 0), "AX Left caret")
+                let learned = localLearning()
+                for _ in 0..<4 { precondition(explicitCycle(client, controller)) }
+                precondition(client.documentText == prefix + "gksrmf " + suffix && localLearning() == learned,
+                             "each acknowledged bound word length supports later cycles without repeated learning")
+            }
+        }
+    }
+
+    private static func testAXBoundHeldCycle() {
+        let (client, controller, _) = axFixture()
+        let text = client.documentText, caret = client.nativeSelection
+        let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+        precondition(!press("", keyCode: 123, controller: controller, client: client))
+        client.setReadbackText(text, selection: caret)
+        client.setSelection(NSRange(location: 2, length: 0))
+        heldShift(controller, client)
+        controller.drainReconversionTimers()
+        precondition(client.documentText == "gksrmf " && client.insertTextCallCount == inserts + 1,
+                     "an active bound occurrence routes both Cycle entry points to committed local replacement")
+        precondition(client.setMarkedTextCallCount == marks && RecentRange.isAbsentMark(client.nativeMarkedRange))
+    }
+
+    private static func testAXDelimiterVariants() {
+        for (prefix, suffix, retire) in [("", "", false), ("😀 ", "🚀tail", false),
+                                         ("\u{feff}", "尾🚀", false), ("\u{feff}", "🚀tail", true)] {
+            for queued in [false, true] {
+                let (client, controller, _) = axFixture(prefix: prefix, suffix: suffix)
+                if retire {
+                    let caret = client.nativeSelection.location
+                    client.setSelection(NSRange(location: 0, length: 1)); client.typeText("")
+                    client.setSelection(NSRange(location: caret - 1, length: 0))
+                }
+                let actualPrefix = retire ? "" : prefix
+                let oldText = client.documentText, oldCaret = client.nativeSelection
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                client.setReadbackText(oldText, selection: oldCaret)
+                hostBackspace(client)
+                if queued { precondition(explicitCycle(client, controller)) }
+                controller.drainReconversionTimers()
+                if !queued { precondition(explicitCycle(client, controller)); controller.drainReconversionTimers() }
+                precondition(client.documentText == actualPrefix + "gksrmf" + suffix,
+                             "only the original native word is replaced; FEFF/surrogate suffix witnesses survive")
+                precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks)
+                precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+                let learned = localLearning()
+                for _ in 0..<4 { precondition(explicitCycle(client, controller)) }
+                precondition(client.documentText == actualPrefix + "gksrmf" + suffix && localLearning() == learned)
+            }
+        }
+    }
+
+    private static func testAXBoundRefusals() {
+        for failure in ["focus/identity", "nil text", "foreign text", "selection", "secure", "mark", "access"] {
+            let (client, controller, reader) = axFixture()
+            let text = client.documentText, caret = client.nativeSelection
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            client.setReadbackText(text, selection: caret)
+            hostBackspace(client)
+            precondition(explicitCycle(client, controller))
+            switch failure {
+            case "focus/identity": reader.available = false
+            case "nil text": reader.textAvailable = false
+            case "foreign text": reader.snapshotText = "다름" // same length, positive foreign observation
+            case "selection": reader.snapshotSelection = NSRange(location: 0, length: 1)
+            case "secure": controller.simulatedSecureInputEnabled = true
+            case "mark": client.setMarkedText("x", selectionRange: NSRange(location: 1, length: 0),
+                                                replacementRange: NSRange(location: 2, length: 0))
+            default: client.setDocumentAccessSupported(false)
+            }
+            controller.drainReconversionTimers()
+            precondition(client.insertTextCallCount == inserts, failure)
+            precondition(localLearning() == nil, "failed AX receipt must not learn")
+            // Even a later real native success cannot restore retired occurrence authority.
+            reader.available = true; reader.textAvailable = true
+            reader.snapshotText = nil; reader.snapshotSelection = nil
+            controller.simulatedSecureInputEnabled = false
+            client.setDocumentAccessSupported(true)
+            if failure == "mark" { client.typeText("") }
+            client.setReadbackText(nil, selection: NSRange(location: 0, length: 0))
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "한글" && client.insertTextCallCount == inserts, failure)
+            precondition(client.setMarkedTextCallCount == marks + (failure == "mark" ? 1 : 0))
+        }
+    }
+
+    private static func testAXBindingRefusals() {
+        for failure in ["positive disagreement", "nil", "optional loses focus", "unknown suffix"] {
+            let (client, controller, reader) = axFixture(suffix: "tail")
+            let text = client.documentText, marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            switch failure {
+            case "positive disagreement": reader.snapshotText = "다름 tail"
+            case "nil": reader.available = false
+            case "optional loses focus":
+                func onString(_ range: NSRange) {
+                    if range.length > 3 { reader.available = false }
+                    else { reader.stringCallback = onString }
+                }
+                reader.stringCallback = onString
+            default: reader.maximumReadLength = 3
+            }
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            if failure == "unknown suffix" {
+                // Wider AX reads are unavailable but the exact baseline remains validated.
+                reader.maximumReadLength = nil
+                hostBackspace(client)
+                precondition(explicitCycle(client, controller))
+                controller.drainReconversionTimers()
+                precondition(client.documentText == "gksrmftail" && client.insertTextCallCount == inserts + 1)
+            } else {
+                reader.available = true; reader.snapshotText = nil; reader.stringCallback = nil
+                precondition(explicitCycle(client, controller))
+                controller.drainReconversionTimers()
+                precondition(client.documentText == text && client.insertTextCallCount == inserts,
+                             "prebinding failures cannot silently use native historical/adjacent fallback")
+                precondition(localLearning() == nil)
+            }
+            precondition(client.setMarkedTextCallCount == marks)
+        }
+    }
+
+    private static func testAXAckLearning() {
+        let (client, controller, reader) = axFixture(keys: "hello")
+        precondition(!press("", keyCode: 123, controller: controller, client: client))
+        client.setSelection(NSRange(location: 5, length: 0))
+        let oldText = client.documentText, oldCaret = client.nativeSelection
+        let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+        // Keep AX fresh through preflight, then retain a SUCCESSFUL old-compatible echo
+        // after the actual native insertion. Equal-length variants keep the same window.
+        client.setInsertTextCallback {
+            reader.snapshotText = oldText
+            reader.snapshotSelection = oldCaret
+        }
+        precondition(explicitCycle(client, controller))
+        client.setInsertTextCallback(nil)
+        precondition(client.documentText == "ㅗ디ㅣㅐ " && client.insertTextCallCount == inserts + 1)
+        precondition(localLearning() == nil, "issued write is not acknowledged learning")
+        for _ in 0..<3 { precondition(explicitCycle(client, controller, repeating: true)) }
+        precondition(client.insertTextCallCount == inserts + 1, "coalesce while old-compatible AX success settles")
+        reader.snapshotText = nil; reader.snapshotSelection = nil
+        controller.drainReconversionTimers()
+        precondition(localLearning() != nil, "learning starts only after exact committed AX acknowledgment")
+        precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks)
+    }
+
+    private static func testAXAckRefusals() {
+        for failure in ["nil", "foreign", "focus/identity", "final native callback"] {
+            let (client, controller, reader) = axFixture(keys: "hello")
+            precondition(!press("", keyCode: 123, controller: controller, client: client))
+            client.setSelection(NSRange(location: 5, length: 0))
+            let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            var finalCallbackRan = false
+            client.setInsertTextCallback {
+                switch failure {
+                case "nil": reader.textAvailable = false
+                case "foreign": reader.snapshotText = "xxxxx "
+                case "final native callback":
+                    onRead(client, number: 8) { finalCallbackRan = true; reader.available = false }
+                default: reader.available = false
+                }
+            }
+            precondition(explicitCycle(client, controller))
+            client.setInsertTextCallback(nil)
+            precondition(client.documentText == "ㅗ디ㅣㅐ " && client.insertTextCallCount == inserts + 1)
+            precondition(failure != "final native callback" || finalCallbackRan,
+                         "the final acknowledgment capability callback must actually lose the original AX field")
+            precondition(localLearning() == nil, "issued-but-unacknowledged AX replacement cannot learn")
+            reader.textAvailable = true; reader.available = true; reader.snapshotText = nil
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "ㅗ디ㅣㅐ " && client.insertTextCallCount == inserts + 1,
+                         "later native/AX success cannot revive a failed acknowledgment")
+            precondition(client.setMarkedTextCallCount == marks && localLearning() == nil)
+        }
+    }
+
+    private static func testAXUnboundOlderHistory() {
+        let (client, controller, _) = axFixture()
+        // Keep two controller-owned committed occurrences, then leave native protocol
+        // selection/text at the newest while the actual field caret visits the older one.
+        for key in "hello" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
+        client.typeText(" ")
+        let original = client.documentText, caret = client.nativeSelection
+        let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+        client.setReadbackText(original, selection: caret)
+        client.setSelection(NSRange(location: 2, length: 0))
+        precondition(explicitCycle(client, controller))
+        controller.drainReconversionTimers()
+        client.setReadbackText(nil, selection: NSRange(location: 0, length: 0))
+        precondition(explicitCycle(client, controller))
+        precondition(client.documentText == original && client.insertTextCallCount == inserts,
+                     "unbound positive AX/native disagreement cannot select either retained occurrence by stale native caret")
+        precondition(client.setMarkedTextCallCount == marks && localLearning() == nil)
+    }
+
+    private static func testAXExpiryAndSecondBackspace() {
+        for failure in ["expiry", "second Backspace", "foreign then old", "nil then old"] {
+            let (client, controller, reader) = axFixture()
+            let oldText = client.documentText, oldCaret = client.nativeSelection
+            let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            precondition(explicitCycle(client, controller))
+            if failure == "expiry" {
+                // Valid old-compatible successes may retry, but never authorize deletion.
+                reader.snapshotText = oldText; reader.snapshotSelection = oldCaret
+            } else {
+                hostBackspace(client)
+                if failure == "second Backspace" {
+                    precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                    hostBackspace(client)
+                } else if failure == "foreign then old" {
+                    reader.snapshotText = "다름"
+                } else { reader.textAvailable = false }
+            }
+            controller.drainReconversionTimers()
+            reader.snapshotText = nil; reader.snapshotSelection = nil; reader.textAvailable = true
+            client.setReadbackText(nil, selection: NSRange(location: 0, length: 0))
+            let actual = client.documentText
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == actual && client.insertTextCallCount == inserts, failure)
+            precondition(client.setMarkedTextCallCount == marks && localLearning() == nil)
+        }
+    }
+
+    private static func testAXReentrancy() {
+        for mutation in ["focus", "text"] {
+            let (client, controller, reader) = axFixture()
+            let text = client.documentText, caret = client.nativeSelection
+            let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            precondition(!press("", keyCode: 123, controller: controller, client: client))
+            client.setReadbackText(text, selection: caret)
+            client.setSelection(NSRange(location: caret.location - 1, length: 0))
+            var finalNativeCallbackRan = false
+            onRead(client, number: 8) {
+                finalNativeCallbackRan = true
+                if mutation == "focus" {
+                    reader.available = false
+                } else {
+                    client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count))
+                    client.typeText("다름 ")
+                    client.setSelection(NSRange(location: caret.location - 1, length: 0))
+                }
+            }
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(finalNativeCallbackRan, "the final native access callback must actually inject the mutation")
+            let expectedText = mutation == "focus" ? text : "다름 "
+            precondition(client.documentText == expectedText && client.insertTextCallCount == inserts,
+                         "native callbacks after the AX read cannot authorize a stale field/text write")
+            reader.available = true
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == expectedText && client.insertTextCallCount == inserts &&
+                         client.setMarkedTextCallCount == marks && localLearning() == nil,
+                         "a later matching field cannot revive the retired AX or adjacent authority")
+        }
+        do {
+            let client = RecordingClient(text: ""), newer = RecordingClient(text: "")
+            let controller = makeController(client)
+            controller.committedTextReader = RecordingCommittedTextReader(client)
+            controller.activateServer(client)
+            var newerTextAfterCallback = ""
+            controller.captureReaderCallback = {
+                controller.committedTextReader = nil
+                controller.activateServer(newer)
+                precondition(press("g", keyCode: 0, controller: controller, client: newer))
+                newerTextAfterCallback = newer.documentText
+            }
+            precondition(press("g", keyCode: 0, controller: controller, client: client))
+            precondition(client.setMarkedTextCallCount == 0 && client.insertTextCallCount == 0,
+                         "superseded factory cannot proceed into original marking")
+            precondition(!newerTextAfterCallback.isEmpty && newer.documentText == newerTextAfterCallback &&
+                         newer.setMarkedTextCallCount == 1, "outer factory preserves the new generation's actual reading")
+        }
+        do {
+            let (client, controller, reader) = axFixture()
+            let inserts = client.insertTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            precondition(explicitCycle(client, controller))
+            let newer = RecordingClient(text: "")
+            var newerTextAfterCallback = ""
+            reader.readCallback = {
+                controller.committedTextReader = nil
+                controller.activateServer(newer)
+                precondition(press("g", keyCode: 0, controller: controller, client: newer))
+                newerTextAfterCallback = newer.documentText
+            }
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "한글" && client.insertTextCallCount == inserts)
+            precondition(!newerTextAfterCallback.isEmpty && newer.documentText == newerTextAfterCallback &&
+                         newer.setMarkedTextCallCount == 1,
+                         "stale AX settlement cleanup preserves a newer generation's mark")
+        }
+        do {
+            let (client, controller, reader) = axFixture()
+            let inserts = client.insertTextCallCount
+            reader.readCallback = {
+                precondition(!press("x", keyCode: 0, controller: controller, client: client))
+                client.typeText("x")
+            }
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            controller.drainReconversionTimers()
+            precondition(explicitCycle(client, controller))
+            precondition(client.documentText == "한글 x" && client.insertTextCallCount == inserts,
+                         "same-owner native dispatch during binding permanently retires the outer proof")
+        }
+    }
+
+    private static func testLocalDelimiterStaleSnapshot() {
+        for retireLeadingMarker in [false, true] {
+            let (client, controller) = localFixture(prefix: retireLeadingMarker ? "\u{feff}" : "")
+            controller.drainReconversionTimers()
+            if retireLeadingMarker {
+                let caret = client.nativeSelection.location
+                client.setSelection(NSRange(location: 0, length: 1))
+                client.typeText("") // Host normalization; Backspace preflight must validate retirement.
+                client.setSelection(NSRange(location: caret - 1, length: 0))
+            }
+            let oldText = client.documentText, oldCaret = client.nativeSelection
+            precondition(oldText == "한글 " && oldCaret == NSRange(location: 3, length: 0))
+            let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            precondition(client.documentText == oldText && client.nativeSelection == oldCaret,
+                         "preflight forwards the original Backspace without editing")
+            precondition(controller.reconversionTimers.first?.0 == 0.050,
+                         "validated preflight must arm a delimiter receipt, including retired-marker origin0")
+
+            client.setReadbackText(oldText, selection: oldCaret)
+            hostBackspace(client)
+            let deletedText = "한글", deletedCaret = NSRange(location: 2, length: 0)
+            precondition(client.documentText == deletedText,
+                         "the host really deleted Space; this is not the omitted-deletion stale case")
+            expectRange(client.nativeSelection, deletedCaret, "actual caret moves despite stale protocol selection")
+            let oldRange = NSRange(location: 0, length: oldText.utf16.count)
+            func expectStaleReadback() {
+                expectRange(client.selectedRange(), oldCaret, "protocol caret remains pre-delete")
+                var actual = NSRange(location: NSNotFound, length: NSNotFound)
+                precondition(client.string(from: oldRange, actualRange: &actual) == oldText)
+                expectRange(actual, oldRange, "substring range is bounded by frozen text, not the shorter document")
+                precondition(client.attributedSubstring(from: oldRange)?.string == oldText)
+            }
+            func expectRefusal() {
+                precondition(client.documentText == deletedText && client.nativeSelection == deletedCaret)
+                precondition(client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks,
+                             "stale evidence cannot authorize native replacement or a new mark")
+                precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
+                precondition(localLearning() == nil, "unacknowledged deletion never learns")
+            }
+            expectStaleReadback()
+            precondition(explicitCycle(client, controller), "explicit intent queues while deletion proof is pending")
+            let reads = client.selectionReadCount
+            controller.fireReconversionTimer() // A stale caret can refuse the bounded text read itself.
+            precondition(client.selectionReadCount > reads)
+            expectStaleReadback()
+            expectRefusal()
+            precondition(controller.reconversionTimers.first?.0 == 0.150)
+            let retryReads = client.selectionReadCount
+            controller.drainReconversionTimers() // The final attempt is at 200ms total; authority expires.
+            precondition(client.selectionReadCount > retryReads && controller.reconversionTimers.isEmpty)
+            expectStaleReadback()
+            expectRefusal()
+
+            client.setReadbackText(nil, selection: oldCaret)
+            expectRange(client.selectedRange(), deletedCaret, "clearing the override exposes the actual caret")
+            let deletedRange = NSRange(location: 0, length: deletedText.utf16.count)
+            var actual = NSRange(location: NSNotFound, length: NSNotFound)
+            precondition(client.string(from: deletedRange, actualRange: &actual) == deletedText)
+            expectRange(actual, deletedRange, "fresh protocol read exposes actual deletion after expiry")
+            precondition(client.string(from: oldRange, actualRange: &actual) == nil)
+            expectRange(actual, NSRange(location: NSNotFound, length: NSNotFound), "cleared snapshot restores real bounds")
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            expectRefusal() // Fresh evidence cannot revive the expired ticket or insert a literal Space.
+            precondition(press("g", keyCode: 0, controller: controller, client: client),
+                         "expired deletion authority must not strand ordinary input")
+            precondition(client.documentText == deletedText + "ㅎ")
+            expectMark(client, at: deletedText.utf16.count, text: "ㅎ", "ordinary composition starts at actual caret")
+        }
+    }
+
+    private static func testLocalDelimiterRefusals() {
+        for failure in ["prefix", "word", "caret", "selection", "mark", "actual", "repeat"] {
+            let (client, controller) = localFixture(prefix: "😀 ", suffix: "tail")
+            let caret = client.nativeSelection
+            switch failure {
+            case "prefix":
+                client.setSelection(NSRange(location: 2, length: 1)); client.typeText("!"); client.setSelection(caret)
+            case "word":
+                client.setSelection(NSRange(location: 3, length: 2)); client.typeText("한굴"); client.setSelection(caret)
+            case "caret": client.setSelection(NSRange(location: caret.location - 1, length: 0))
+            case "selection": client.setSelection(NSRange(location: caret.location - 1, length: 1))
+            case "mark":
+                client.setSelection(NSRange(location: 3, length: 2))
+                client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 3, length: 2))
+            case "actual": client.setWrongActualRange(true)
+            default: break
+            }
+            let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client, repeating: failure == "repeat"))
+            precondition(client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks)
+            hostBackspace(client)
+            client.setWrongActualRange(false)
+            let text = client.documentText
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == text && client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks, failure)
+            precondition(localLearning() == nil)
+        }
+    }
+
+    private static func testLocalDelimiterInterruptions() {
+        for failure in ["prefix", "word", "right", "caret", "selection", "mark", "focus", "refocus", "secure", "reentrant", "ordinary"] {
+            let (client, controller) = localFixture(prefix: "😀 ", suffix: "tail")
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            precondition(explicitCycle(client, controller)) // Intent waits for deletion receipt.
+            let caret = client.nativeSelection
+            let other = RecordingClient(text: "other")
+            switch failure {
+            case "prefix":
+                client.setSelection(NSRange(location: 2, length: 1)); client.typeText("!"); client.setSelection(caret)
+            case "word":
+                client.setSelection(NSRange(location: 3, length: 2)); client.typeText("한굴"); client.setSelection(caret)
+            case "right":
+                client.setSelection(NSRange(location: caret.location, length: 1)); client.typeText("x"); client.setSelection(caret)
+            case "caret": client.setSelection(NSRange(location: caret.location - 1, length: 0))
+            case "selection": client.setSelection(NSRange(location: caret.location - 1, length: 1))
+            case "mark":
+                client.setMarkedText("x", selectionRange: NSRange(location: 1, length: 0), replacementRange: caret)
+            case "focus": controller.activateServer(other)
+            case "refocus": controller.activateServer(other); controller.activateServer(client)
+            case "secure": controller.simulatedSecureInputEnabled = true
+            case "reentrant":
+                client.setReadCallback {
+                    precondition(!press("x", keyCode: 0, controller: controller, client: client))
+                    client.typeText("x")
+                }
+            case "ordinary":
+                precondition(press("d", keyCode: 0, controller: controller, client: client))
+            default: preconditionFailure("unknown case")
+            }
+            let text = client.documentText, inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            controller.drainReconversionTimers()
+            client.setReadCallback(nil)
+            controller.simulatedSecureInputEnabled = false
+            precondition(client.documentText == (failure == "reentrant" ? "😀 한글xtail" : text), failure)
+            precondition(client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks, failure)
+            precondition(localLearning() == nil, "interrupted segment must never learn")
+            precondition(other.documentText == "other" && other.insertTextCallCount == 0 && other.setMarkedTextCallCount == 0)
+        }
+    }
+
+    private static func testLocalDelimiterSecondBackspace() {
+        for settled in [false, true] {
+            let (client, controller) = localFixture(prefix: "😀 ", suffix: "tail")
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            if settled { controller.drainReconversionTimers() }
+            else { precondition(explicitCycle(client, controller)) }
+            let inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            precondition(client.documentText == "😀 한tail", "second original Backspace deletes a real word character")
+            controller.drainReconversionTimers()
+            precondition(explicitCycle(client, controller))
+            controller.drainReconversionTimers()
+            precondition(client.documentText == "😀 한tail" && client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks)
+            precondition(localLearning() == nil)
+        }
+    }
+
+    private static func testExplicitNoDocumentAccess() {
+        let client = RecordingClient(text: "")
+        client.setDocumentAccessSupported(false)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        precondition(explicitCycle(client, controller), "no-access idle still reserves recognized enabled command")
+        precondition(client.documentText.isEmpty && client.insertTextCallCount == 0 && client.setMarkedTextCallCount == 0)
+        for key in "gksrmf" { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
+        precondition(explicitCycle(client, controller), "history disabled does not disable current composition cycle")
+        precondition(client.documentText == "gksrmf")
+        precondition(press(" ", keyCode: 49, controller: controller, client: client, modifiers: .option))
+        let text = client.documentText, inserts = client.insertTextCallCount, marks = client.setMarkedTextCallCount
+        precondition(!explicitCycle(client, controller), "paused no-access command passes through")
+        precondition(client.documentText == text && client.insertTextCallCount == inserts && client.setMarkedTextCallCount == marks)
+    }
+
+    private static func testDelimiterIdleCommit() {
+        for delayed in [false, true] {
+            for phase in ["space", "preflight", "pending", "receipt", "insert"] {
+                let (client, controller) = localFixture(delayed: delayed)
+                let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+                if phase == "space" { controller.commitComposition(client) }
+                if phase == "preflight" { client.setReadCallback { controller.commitComposition(client) } }
+                precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+                hostBackspace(client)
+                if phase == "pending" { controller.commitComposition(client) }
+                if phase == "receipt" { client.setReadCallback { controller.commitComposition(client) } }
+                if phase == "insert" { client.setInsertTextCallback { controller.commitComposition(client) } }
+                precondition(explicitCycle(client, controller))
+                controller.drainReconversionTimers()
+                precondition(client.documentText == "gksrmf", "idle callback cannot cancel receipt: \(phase), delayed=\(delayed)")
+                precondition(client.insertTextCallCount == inserts + 1 && client.setMarkedTextCallCount == marks)
+            }
+        }
+    }
+
+    private static func testDelimiterRefusedOldEcho() {
+        let (client, controller) = localFixture()
+        let text = client.documentText, inserts = client.insertTextCallCount
+        client.setPartialDocumentReads(true)
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        client.setPartialDocumentReads(false)
+        // Simulate an old host echo after the forwarded deletion. It must not revive
+        // the adjacent window when the delimiter preflight was unavailable.
+        precondition(explicitCycle(client, controller))
+        controller.drainReconversionTimers()
+        precondition(client.documentText == text && client.insertTextCallCount == inserts)
+        precondition(localLearning() == nil)
+        precondition(press("g", keyCode: 0, controller: controller, client: client), "cancelled ticket cannot leave core busy")
+    }
+
+    private static func testDelimiterForeignSurrogate() {
+        let (client, controller) = localFixture(prefix: "Q ", suffix: "🚀")
+        let original = client.documentText, caret = client.nativeSelection
+        let reads = client.stringFromRangeReadCount, inserts = client.insertTextCallCount
+        var foreign = false
+        func observe() {
+            let count = client.stringFromRangeReadCount - reads
+            if count == 3 && !foreign {
+                foreign = true
+                client.setSelection(NSRange(location: 1, length: 1)); client.typeText("!")
+                client.setSelection(caret)
+            } else if count == 5 {
+                client.setSelection(NSRange(location: 1, length: 1)); client.typeText(" ")
+                client.setSelection(caret)
+            }
+            client.setReadCallback { observe() }
+        }
+        client.setReadCallback { observe() }
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        client.setReadCallback {}
+        precondition(foreign, "fixture must expose foreign prefix in the half-surrogate read")
+        client.setSelection(NSRange(location: 0, length: client.documentText.utf16.count)); client.typeText(original)
+        client.setSelection(caret)
+        hostBackspace(client)
+        precondition(explicitCycle(client, controller))
+        controller.drainReconversionTimers()
+        precondition(client.documentText == "Q 한글🚀" && client.insertTextCallCount == inserts,
+                     "later old prefix cannot erase a foreign positive observation")
+        precondition(localLearning() == nil)
+    }
+
+    private static func testSegmentNestedReceipt() {
+        let (client, controller) = localFixture()
+        precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+        hostBackspace(client)
+        controller.drainReconversionTimers()
+        let inserts = client.insertTextCallCount
+        var nested = false
+        client.setReadCallback {
+            nested = true
+            client.setInsertTextCallback { client.setPartialDocumentReads(true) }
+            precondition(explicitCycle(client, controller))
+        }
+        precondition(explicitCycle(client, controller))
+        precondition(nested && client.documentText == "gksrmf" && client.insertTextCallCount == inserts + 1)
+        client.setPartialDocumentReads(false)
+        controller.drainReconversionTimers()
+        precondition(explicitCycle(client, controller))
+        controller.drainReconversionTimers()
+        precondition(client.documentText == "한글" && client.insertTextCallCount == inserts + 2,
+                     "superseded outer cycle must preserve the newer acknowledged segment")
     }
 
     private static func makeController(_ client: RecordingClient) -> TestTacitController {

@@ -133,8 +133,40 @@ class TacitController: IMKInputController {
     private var queuedExplicitCycle = false
     private var localEdit: PendingLocalEdit?
     private var pendingDelete: PendingDelete?
+    private var pendingDelimiter: PendingDelimiter?
+    private var ownedSegment = false
     private var deleteReading = false
     private var heldShift = HeldShiftGesture()
+    private var nativeBundle: String?
+    private var capturedField: CapturedField?
+    private var localReadSource = LocalReadSource.native
+    private var committedAuthorityRetired = false
+
+    private struct CapturedField {
+        let session: Session
+        let history: UInt64
+        let reader: any CommittedTextReader
+        let originalStart: Int
+        var occurrence: String?
+        var wordRange: NSRange?
+        var word: String?
+        var delimiter: String?
+    }
+
+    private struct BoundCommittedField {
+        let session: Session
+        let history: UInt64
+        let reader: any CommittedTextReader
+        let occurrence: String
+        let wordRange: NSRange
+        // nil is unknown, never EOF. A nonnil witness is re-read when required.
+        let right: String?
+    }
+
+    private enum LocalReadSource {
+        case native
+        case ax(BoundCommittedField)
+    }
 
     deinit {
         if let ime = ime { ts_free(ime) }
@@ -153,6 +185,8 @@ class TacitController: IMKInputController {
         let delimiter: String
         let dispatchRevision: UInt64
         let historyRevision: UInt64
+        let source: LocalReadSource
+        let captureAccepted: Bool
     }
 
     private struct PendingLocalEdit {
@@ -164,6 +198,20 @@ class TacitController: IMKInputController {
         let caret: Int
         let dispatchRevision: UInt64
         let historyRevision: UInt64
+        let source: LocalReadSource
+        let replacementRange: NSRange
+        let replacementLength: Int
+    }
+
+    /// A pass-through host Backspace, not a native mutation issued by the controller.
+    private struct PendingDelimiter {
+        let session: Session
+        let id: String
+        let before: LocalObservation
+        let right: String
+        let dispatchRevision: UInt64
+        let historyRevision: UInt64
+        let source: LocalReadSource
     }
 
     private struct PendingDelete {
@@ -242,13 +290,15 @@ class TacitController: IMKInputController {
         guard currentActivation() else { return }
         ts_activate(ime, app)
         guard currentActivation() else { return }
+        nativeBundle = bundle
+        committedAuthorityRetired = false
         owner = ObjectIdentifier(input as AnyObject)
         _ = recent(["type": "enable", "enabled": access])
     }
 
     override func deactivateServer(_ sender: Any!) {
         guard let (input, token) = callbackSession(sender) else { return }
-        commitComposition(input)
+        commitComposition(input, terminating: true)
         guard owner == token.owner, generation == token.generation else { return }
         discard()
         owner = nil
@@ -256,12 +306,30 @@ class TacitController: IMKInputController {
     }
 
     override func commitComposition(_ sender: Any!) {
+        commitComposition(sender, terminating: false)
+    }
+
+    private func commitComposition(_ sender: Any!, terminating: Bool) {
         guard let ime = ime, let (input, token) = callbackSession(sender) else { return }
+        let field = capturedField, operationDispatch = dispatchRevision, operationHistory = historyRevision
+        func invalidateHistory() {
+            self.invalidateHistory(field, dispatch: operationDispatch, history: operationHistory)
+        }
+        // IMK can issue redundant same-owner commit callbacks while native reads settle.
+        // With no actual mark there is nothing to commit: do not close adjacent authority.
+        // Explicit termination still settles learning and deactivation still discards state.
+        if !terminating, composition.markedText == nil, !historicalOpen,
+           (!applying || deleteReading || localEdit != nil || pendingDelimiter != nil) {
+            _ = recent(["type": "idle_commit"])
+            heldShift.settle()
+            return
+        }
         if applying {
             heldShift.cancel()
             deferredCommit = true
             return
         }
+        if pendingDelimiter != nil { invalidateHistory() }
         if pendingDelete != nil { settleDelete(input, token) }
         guard current(token) else { return }
         if localEdit != nil { invalidateHistory() }
@@ -286,6 +354,10 @@ class TacitController: IMKInputController {
         IsSecureEventInputEnabled()
     }
 
+    func captureCommittedTextReader(expectedBundle: String) -> (any CommittedTextReader)? {
+        AXCommittedTextReader.capture(expectedBundle: expectedBundle)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let ime = ime, let event = event,
               event.type == .keyDown || event.type == .flagsChanged,
@@ -293,9 +365,27 @@ class TacitController: IMKInputController {
         // Capture ownership before any client read, and recheck it after every callback.
         guard let token = session(input) else { heldShift.suppress(event); return false }
         guard current(token) else { heldShift.suppress(event); return false }
+        let field = capturedField, operationDispatch = dispatchRevision, operationHistory = historyRevision
+        func invalidateHistory() {
+            self.invalidateHistory(field, dispatch: operationDispatch, history: operationHistory)
+        }
         if !applying, pendingDelete != nil { settleDelete(input, token) }
         guard current(token) else { heldShift.suppress(event); return false }
-        if applying && deleteReading { dispatchRevision &+= 1 }
+        if applying && deleteReading {
+            // This branch forwards input; it cannot create newer IME ownership.
+            // Retire the interrupted ticket now rather than stranding a busy core
+            // when the outer read notices the revision change.
+            _ = recent(["type": "delimiter_cancel"])
+            invalidateHistory()
+            heldShift.suppress(event)
+            // Read callbacks never own unrelated native input. A nested recognized
+            // command remains reserved, but the interrupted receipt is retired.
+            if event.type == .keyDown, event.keyCode == 49,
+               event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .shift {
+                return recent(["type": "cycle_status"])?.status == "accepted" && current(token)
+            }
+            return false
+        }
         if event.type == .flagsChanged {
             if applying { heldShift.suppress(event); return false }
             if heldShift.update(event), current(token) { _ = dispatchCycle(input, token) }
@@ -307,20 +397,49 @@ class TacitController: IMKInputController {
         let explicitCycle = event.keyCode == 49 &&
             event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .shift
         if explicitCycle {
+            // Presence of the exact chord is sufficient; there is no Shift hold threshold.
+            // Missing modifier flags cannot be inferred from a later event.
+            guard recent(["type": "cycle_status"])?.status == "accepted", current(token) else { return false }
             heldShift.cancel()
             // One intent while capture settles; issued replacements reject/coalesce repeats.
             if localEdit != nil || applying { return true }
             queuedExplicitCycle = true
-            let consumed = delayedCapture != nil ? true : dispatchCycle(input, token, allowLocal: true)
-            if delayedCapture == nil { queuedExplicitCycle = false }
-            return consumed
+            if pendingDelimiter == nil && delayedCapture == nil {
+                _ = dispatchCycle(input, token, allowLocal: true)
+                queuedExplicitCycle = false
+            }
+            // An enabled explicit command is reserved even when no conversion is possible.
+            return true
         }
+        if pendingDelimiter != nil || ownedSegment {
+            // In particular a second Backspace deletes a real word character. It cannot
+            // inherit the first deletion's segment authority or queue another native edit.
+            invalidateHistory()
+        }
+        let plainBackspace = event.keyCode == 51 && !event.isARepeat &&
+            event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+        if plainBackspace, !applying, composition.markedText == nil, !historicalOpen {
+            if retireLeadingMarker(input, token) == .interrupted { return false }
+            if !bindCommittedField(input, token) { return false }
+            if prepareDelimiter(input, token) { return false }
+        }
+        guard current(token) else { return false }
         if delayedCapture != nil, !delayedCaptureMovedLeft, !applying,
            event.keyCode == 123, !event.isARepeat,
            event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty {
             // Exactly one host Left after Space is navigation evidence, not an edit.
             // Do not reconcile the stale bridge context or retire its unaccepted ticket.
-            delayedCaptureMovedLeft = true
+            if retireLeadingMarker(input, token) == .interrupted { return false }
+            guard bindCommittedField(input, token, retainPendingForLeft: true) else { return false }
+            if delayedCapture != nil { delayedCaptureMovedLeft = true }
+            return false
+        }
+        if capturedField != nil, composition.markedText == nil, !historicalOpen, !applying,
+           event.keyCode == 123, !event.isARepeat,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty {
+            if retireLeadingMarker(input, token) == .interrupted { return false }
+            // Do not feed stale native caret/context through the ordinary-key bridge.
+            _ = bindCommittedField(input, token)
             return false
         }
         if localEdit != nil || delayedCapture != nil {
@@ -333,7 +452,7 @@ class TacitController: IMKInputController {
 
         // Shift+Esc is an ordinary host shortcut, never historical cancel/cycle.
         if event.keyCode == 53, event.modifierFlags.contains(.shift) {
-            commitComposition(input)
+            commitComposition(input, terminating: true)
             // A nested shortcut coalesces settlement after the in-flight receipt;
             // invalidating its pending proposal here would destroy that ownership.
             guard current(token), !applying else { return false }
@@ -368,6 +487,7 @@ class TacitController: IMKInputController {
                 guard historical("confirm", input) == .applied else { return true }
             }
         } else if composition.markedText == nil && kind == .escape {
+            if capturedField != nil || committedAuthorityRetired { invalidateHistory(); return true }
             // Core alone owns escape_to_app policy.
             switch historical("open", input) {
             case .applied, .failed: return true
@@ -404,13 +524,41 @@ class TacitController: IMKInputController {
     /// A fresh right press after the left-hold threshold reaches this dispatcher.
     private func dispatchCycle(_ input: IMKTextInput, _ token: Session, allowLocal: Bool = false) -> Bool {
         guard let ime = ime, current(token) else { return false }
-        if delayedCapture != nil || localEdit != nil { return true }
+        let field = capturedField, operationDispatch = dispatchRevision, operationHistory = historyRevision
+        func invalidateHistory() {
+            self.invalidateHistory(field, dispatch: operationDispatch, history: operationHistory)
+        }
+        if delayedCapture != nil || localEdit != nil || pendingDelimiter != nil { return true }
+        if case .ax = localReadSource {
+            // Bound occurrences never enter historical/adjacent paths using stale IMK selection.
+            _ = localCycle(input, token)
+            return true
+        }
+        if ownedSegment {
+            // Segment authority never enters the whole-word marked-text route.
+            let dispatch = dispatchRevision, history = historyRevision
+            if allowLocal, localCycle(input, token) != .applied, current(token),
+               dispatchRevision == dispatch, historyRevision == history { invalidateHistory() }
+            return true
+        }
         if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) {
             if current(token) { heldShift.cancel() }
             return current(token)
         }
         guard current(token) else { return false }
         if delayedCapture != nil { return true }
+        if committedAuthorityRetired, composition.markedText == nil { return true }
+        if capturedField != nil, composition.markedText == nil {
+            guard bindCommittedField(input, token) else { return true }
+            if case .ax = localReadSource {
+                _ = localCycle(input, token)
+                return true
+            }
+            // Original AX ownership without positive binding cannot select an older
+            // history by a stale native caret. Refuse rather than guessing a target.
+            invalidateHistory()
+            return true
+        }
         if historicalOpen {
             if historical("cycle", input) == .failed, current(token) { heldShift.cancel() }
             return true
@@ -444,6 +592,8 @@ class TacitController: IMKInputController {
     /// Optional ordinary context. Never query unreliable echoes while owning an ordinary mark.
     private func textBeforeCaret(_ input: IMKTextInput, _ token: Session) -> InputContext? {
         let revision = dispatchRevision
+        let field = capturedField, history = historyRevision
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: revision, history: history) }
         func uninterrupted() -> Bool { current(token) && dispatchRevision == revision }
         guard uninterrupted() else { return nil }
         if composition.markedText != nil { return InputContext(text: nil, start: composition.start) }
@@ -485,6 +635,190 @@ class TacitController: IMKInputController {
             a.selected == b.selected && a.marked == b.marked && a.text.utf16.elementsEqual(b.text.utf16)
     }
 
+    /// The full-extent path remains authoritative where available (e.g. TextEdit).
+    /// Only a length-unavailable host can use this weaker, original-owned-segment route.
+    /// No unavailable suffix read is ever interpreted as document end.
+    private func prepareDelimiter(_ input: IMKTextInput, _ token: Session) -> Bool {
+        let revision = dispatchRevision, history = historyRevision
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == revision && historyRevision == history
+        }
+        applying = true
+        deleteReading = true
+        deferredCommit = false
+        var unavailableExtent = false
+        let full: RecentSnapshot?
+        switch localReadSource {
+        case .native: full = snapshot(input, token, onUnavailableExtent: { unavailableExtent = true })
+        case .ax: full = nil; unavailableExtent = true
+        }
+        guard current(token) else { return true }
+        if !uninterrupted() || deferredCommit {
+            return cancelDelimiterRead(token, revision: revision, history: history)
+        }
+        guard full == nil, unavailableExtent else {
+            applying = false
+            deleteReading = false
+            return false
+        }
+        // Claim the read phase before callbacks; nested keys retire it rather than
+        // racing the immutable receipt. The original Backspace is always passed once.
+        let selected = sourceSelection(input, token, source: localReadSource)
+        guard uninterrupted() else {
+            return cancelDelimiterRead(token, revision: revision, history: history)
+        }
+        let selection = selected.flatMap(RecentRange.init)
+        let target = selection.flatMap { recent(["type": "delimiter_read", "selected": $0.json]) }
+        guard uninterrupted(), target?.status == "local_target", let range = target?.range?.native else {
+            return cancelDelimiterRead(token, revision: revision, history: history)
+        }
+        let caret = NSMaxRange(range)
+        let first = localObservation(input, token, range: range, source: localReadSource, allowedCarets: [caret])
+        guard uninterrupted() else { return cancelDelimiterRead(token, revision: revision, history: history) }
+        let second = localObservation(input, token, range: range, source: localReadSource, allowedCarets: [caret])
+        guard uninterrupted() else { return cancelDelimiterRead(token, revision: revision, history: history) }
+        guard let before = first, let second = second, before.matches(second),
+              before.selected == selection else { return cancelDelimiterRead(token, revision: revision, history: history) }
+        // Preserve a real bounded right witness when readable. Exact one/two-unit
+        // reads cover BMP and surrogate-pair edges without a document-length query.
+        var rightObservation: LocalObservation?
+        var unrepresentableRight = false
+        let extras: [Int]
+        switch localReadSource {
+        case .native: extras = [1, 2]
+        case .ax(let bound): extras = bound.right.map { [$0.utf16.count] } ?? []
+        }
+        for extra in extras {
+            guard range.location < NSNotFound - range.length - extra else { return cancelDelimiterRead(token, revision: revision, history: history) }
+            let wider = NSRange(location: range.location, length: range.length + extra)
+            let a = localObservation(input, token, range: wider, source: localReadSource, allowedCarets: [caret])
+            guard uninterrupted() else { return cancelDelimiterRead(token, revision: revision, history: history) }
+            let b = localObservation(input, token, range: wider, source: localReadSource, allowedCarets: [caret])
+            guard uninterrupted() else { return cancelDelimiterRead(token, revision: revision, history: history) }
+            // Every positive observation must preserve the immutable owned prefix,
+            // even when an unrepresentable suffix edge requires a wider retry.
+            for observed in [a, b].compactMap({ $0 }) {
+                guard observed.selected == before.selected,
+                      observed.text.utf16.prefix(before.text.utf16.count).elementsEqual(before.text.utf16) else {
+                    return cancelDelimiterRead(token, revision: revision, history: history)
+                }
+                if case .ax(let bound) = localReadSource, let right = bound.right,
+                   !(observed.text as NSString).substring(from: before.range.length).utf16.elementsEqual(right.utf16) {
+                    return cancelDelimiterRead(token, revision: revision, history: history)
+                }
+            }
+            if let a = a, let b = b, a.matches(b) {
+                // NSString can expose half a surrogate at a requested edge. Swift/JSON
+                // cannot faithfully carry that value; retry the complete scalar instead
+                // of retaining a replacement-character witness. Legitimate U+FFFD also
+                // refuses conservatively when no representable wider read is available.
+                if a.text.unicodeScalars.contains(where: { $0.value == 0xFFFD }) {
+                    unrepresentableRight = true
+                    continue
+                }
+                rightObservation = a
+                break
+            }
+            if a != nil || b != nil { return cancelDelimiterRead(token, revision: revision, history: history) }
+            if case .ax = localReadSource { return cancelDelimiterRead(token, revision: revision, history: history) }
+        }
+        if case .ax = localReadSource {
+            let baseline = localObservation(input, token, range: range, source: localReadSource, allowedCarets: [caret])
+            guard uninterrupted() else { return cancelDelimiterRead(token, revision: revision, history: history) }
+            guard let baseline = baseline, baseline.matches(before) else {
+                return cancelDelimiterRead(token, revision: revision, history: history)
+            }
+        }
+        guard (!unrepresentableRight || rightObservation != nil), !deferredCommit else { return cancelDelimiterRead(token, revision: revision, history: history) }
+        let reply = recent(["type": "delimiter_prepare", "observation": before.json,
+                            "right": rightObservation.map { $0.json as Any } ?? NSNull()])
+        guard uninterrupted(), reply?.status == "delete_ready", let id = reply?.id else {
+            return cancelDelimiterRead(token, revision: revision, history: history)
+        }
+        let right = rightObservation.map { ($0.text as NSString).substring(from: before.range.length) } ?? ""
+        // Retire capture timers only after the same issued word+Space is proven.
+        delayedCapture = nil
+        delayedCaptureMovedLeft = false
+        boundaryPending = false
+        pendingWordProof = nil
+        queuedExplicitCycle = false
+        let pending = PendingDelimiter(session: token, id: id, before: before, right: right,
+                                       dispatchRevision: revision, historyRevision: history, source: localReadSource)
+        pendingDelimiter = pending
+        applying = false
+        deleteReading = false
+        scheduleReconversionRead(after: 0.050) { [weak self] in
+            self?.settleDelimiter(input, pending, final: false)
+        }
+        return true
+    }
+
+    @discardableResult
+    private func cancelDelimiterRead(_ token: Session, revision: UInt64, history: UInt64) -> Bool {
+        // A stale outer read cannot change flags or retire a newer same-owner operation.
+        if current(token), dispatchRevision == revision, historyRevision == history {
+            applying = false
+            deleteReading = false
+            deferredCommit = false
+            _ = recent(["type": "delimiter_cancel"])
+            invalidateHistory()
+        }
+        return true
+    }
+
+    private func settleDelimiter(_ input: IMKTextInput, _ pending: PendingDelimiter, final: Bool) {
+        let token = pending.session
+        let revision = pending.dispatchRevision, history = pending.historyRevision
+        let field = capturedField
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: revision, history: history) }
+        func uninterrupted() -> Bool {
+            current(token) && pendingDelimiter?.id == pending.id &&
+                dispatchRevision == pending.dispatchRevision && historyRevision == pending.historyRevision
+        }
+        guard uninterrupted() else { return }
+        let expected = String(pending.before.text.dropLast()) + pending.right
+        let range = NSRange(location: pending.before.range.location, length: expected.utf16.count)
+        let caret = pending.before.selected.location - 1
+        applying = true
+        deleteReading = true
+        deferredCommit = false
+        var invalid = false
+        let first = localObservation(input, token, range: range, source: pending.source, allowedCarets: [caret, caret + 1],
+                                     onInvalid: { invalid = true })
+        guard uninterrupted() else { _ = cancelDelimiterRead(token, revision: revision, history: history); return }
+        let second = localObservation(input, token, range: range, source: pending.source, allowedCarets: [caret, caret + 1],
+                                      onInvalid: { invalid = true })
+        guard uninterrupted() else { _ = cancelDelimiterRead(token, revision: revision, history: history); return }
+        applying = false
+        deleteReading = false
+        if invalid || deferredCommit { _ = cancelDelimiterRead(token, revision: revision, history: history); return }
+        for o in [first, second].compactMap({ $0 }) {
+            let issued = o.text.utf16.elementsEqual(expected.utf16) && o.selected.location == caret
+            let oldText = pending.before.text + pending.right
+            let old = o.selected == pending.before.selected &&
+                o.text.utf16.elementsEqual(oldText.utf16.prefix(range.length))
+            if !issued && !old { invalidateHistory(); return }
+        }
+        if let first = first, let second = second, first.matches(second),
+           first.text.utf16.elementsEqual(expected.utf16), first.selected.location == caret {
+            let reply = recent(["type": "delimiter_ack", "id": pending.id, "observation": first.json])
+            guard uninterrupted() else { return }
+            pendingDelimiter = nil
+            guard reply?.status == "accepted" else { invalidateHistory(); return }
+            ownedSegment = true
+            let execute = queuedExplicitCycle
+            queuedExplicitCycle = false
+            if execute { _ = dispatchCycle(input, token, allowLocal: true) }
+        } else if !final {
+            scheduleReconversionRead(after: 0.150) { [weak self] in
+                self?.settleDelimiter(input, pending, final: true)
+            }
+        } else {
+            _ = recent(["type": "delimiter_ack", "id": pending.id, "observation": NSNull()])
+            if uninterrupted() { invalidateHistory() }
+        }
+    }
+
     private func prepareDelete(_ input: IMKTextInput, _ token: Session) {
         let revision = dispatchRevision
         let history = historyRevision
@@ -501,7 +835,7 @@ class TacitController: IMKInputController {
         deferredCommit = false
         guard uninterrupted, let first = first, sameSnapshot(first, second) else {
             invalidateHistory()
-            if commit { commitComposition(input) }
+            if commit { commitComposition(input, terminating: true) }
             return
         }
         let reply = recent(["type": "delete_prepare", "snapshot": first.json])
@@ -536,10 +870,28 @@ class TacitController: IMKInputController {
                             "snapshot": observed.map { $0.json as Any } ?? NSNull()])
         guard current(token) else { return }
         if reply?.status != "accepted" { invalidateHistory() }
-        if commit { commitComposition(input) }
+        if commit { commitComposition(input, terminating: true) }
+    }
+
+    /// AX terminal refusal also closes its matching adjacent window without learning.
+    /// The snapshot belongs to the outer operation, never to whatever replaced it.
+    private func invalidateHistory(_ field: CapturedField?, dispatch: UInt64, history: UInt64) {
+        guard let field = field else {
+            guard capturedField == nil else { return }
+            invalidateHistory(); return
+        }
+        guard owner == field.session.owner, generation == field.session.generation,
+              dispatchRevision == dispatch, historyRevision == history, field.history == history,
+              let active = capturedField, active.session.owner == field.session.owner,
+              active.session.generation == field.session.generation, active.history == field.history,
+              active.occurrence == field.occurrence, active.wordRange == field.wordRange,
+              ObjectIdentifier(active.reader) == ObjectIdentifier(field.reader) else { return }
+        if field.occurrence != nil { _ = recent(["type": "delimiter_cancel"]) }
+        invalidateHistory()
     }
 
     private func invalidateHistory() {
+        if capturedField != nil { committedAuthorityRetired = true }
         dispatchRevision &+= 1
         historyRevision &+= 1
         historicalOwnership = nil
@@ -551,13 +903,21 @@ class TacitController: IMKInputController {
         queuedExplicitCycle = false
         localEdit = nil
         pendingDelete = nil
+        pendingDelimiter = nil
+        ownedSegment = false
+        capturedField = nil
+        localReadSource = .native
+        // Invalidated reads no longer own the applying flags either.
+        if deleteReading { applying = false; deleteReading = false; deferredCommit = false }
         _ = recent(["type": "invalidate"])
     }
 
     /// Security/anomaly teardown is deliberately not ordinary reset/finalization/learning.
     private func discard() {
+        if capturedField != nil { committedAuthorityRetired = true }
         heldShift.cancel()
         generation &+= 1
+        nativeBundle = nil
         composition.reset()
         historicalOwnership = nil
         historicalOpen = false
@@ -568,6 +928,10 @@ class TacitController: IMKInputController {
         queuedExplicitCycle = false
         localEdit = nil
         pendingDelete = nil
+        pendingDelimiter = nil
+        ownedSegment = false
+        capturedField = nil
+        localReadSource = .native
         deleteReading = false
         deferredCommit = false
         applying = false
@@ -617,11 +981,83 @@ class TacitController: IMKInputController {
         return observed.withOwnedMark(owned.range)
     }
 
+    private enum MarkerRetirement { case unchanged, retired, interrupted }
+
+    /// Some rich-text clients remove their observed leading U+FEFF after host Space.
+    /// This is a distinct pending-capture receipt, never a search or general rebase.
+    private func retireLeadingMarker(_ input: IMKTextInput, _ token: Session,
+                                     pending: PendingWordProof? = nil) -> MarkerRetirement {
+        guard !applying, let proof = pending ?? pendingWordProof,
+              proof.range.location == 1, proof.range.length <= 1024,
+              proof.delimiter == " ", !delayedCaptureMovedLeft,
+              proof.session.owner == token.owner, proof.session.generation == token.generation,
+              proof.dispatchRevision == dispatchRevision, proof.historyRevision == historyRevision else { return .unchanged }
+        let revision = dispatchRevision, history = historyRevision
+        let field = capturedField
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: revision, history: history) }
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == revision && historyRevision == history
+        }
+        guard uninterrupted() else { return .interrupted }
+        let expected = proof.word + proof.delimiter
+        let range = NSRange(location: 0, length: expected.utf16.count)
+        let target = recent(["type": "capture_marker_read", "id": proof.id])
+        guard uninterrupted() else { return .interrupted }
+        guard target?.status == "local_target" else { return .unchanged }
+        guard target?.range?.native == range else { invalidateHistory(); return .interrupted }
+        let oldPrefix = "\u{feff}" + proof.word
+        func supported(_ observation: LocalObservation?) -> Bool {
+            guard let observation = observation else { return true }
+            return observation.text.utf16.elementsEqual(expected.utf16) ||
+                observation.text.utf16.elementsEqual(oldPrefix.utf16)
+        }
+        applying = true
+        deleteReading = true
+        deferredCommit = false
+        let first = localObservation(input, token, range: range, allowedCarets: [range.length])
+        guard uninterrupted(), supported(first) else {
+            _ = cancelDelimiterRead(token, revision: revision, history: history)
+            return .interrupted
+        }
+        let second = localObservation(input, token, range: range, allowedCarets: [range.length])
+        guard uninterrupted(), !deferredCommit, supported(second) else {
+            _ = cancelDelimiterRead(token, revision: revision, history: history)
+            return .interrupted
+        }
+        applying = false
+        deleteReading = false
+        guard let first = first, let second = second, first.matches(second),
+              first.text.utf16.elementsEqual(expected.utf16) else { return .unchanged }
+        // Core independently requires the exact original FEFF witness, acknowledged
+        // Word stage and matching adjacent commit. A matching string alone is insufficient.
+        let reply = recent(["type": "capture_retire_marker", "id": proof.id, "observation": first.json])
+        guard uninterrupted() else { return .interrupted }
+        guard reply?.status == "accepted" else { invalidateHistory(); return .interrupted }
+        boundaryPending = false
+        pendingWordProof = nil
+        if delayedCapture?.id == proof.id {
+            delayedCapture = nil
+            delayedCaptureMovedLeft = false
+        }
+        if var field = capturedField {
+            guard field.wordRange == proof.range, field.word == proof.word else {
+                invalidateHistory(); return .interrupted
+            }
+            field.wordRange = NSRange(location: 0, length: proof.range.length)
+            capturedField = field
+            guard bindCommittedField(input, token, acceptPending: false) else { return .interrupted }
+        }
+        return .retired
+    }
+
     /// No length query on capture: the core supplies the exact word/boundary range.
     /// False stops a superseded caller without discarding its newer same-owner operation.
     private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) -> Bool {
+        if boundary, retireLeadingMarker(input, token) == .interrupted { return false }
         let revision = dispatchRevision
         let history = historyRevision
+        let field = capturedField
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: revision, history: history) }
         func uninterrupted() -> Bool {
             current(token) && dispatchRevision == revision && historyRevision == history
         }
@@ -638,6 +1074,19 @@ class TacitController: IMKInputController {
             boundaryPending = false
             pendingWordProof = nil
             return true
+        }
+        if var field = capturedField {
+            guard field.session.owner == token.owner, field.session.generation == token.generation,
+                  field.history == history, field.originalStart == range.location,
+                  let occurrence = capture.occurrence,
+                  field.occurrence == nil || field.occurrence == occurrence else {
+                invalidateHistory(); return false
+            }
+            field.occurrence = occurrence
+            field.wordRange = range
+            field.word = word
+            field.delimiter = delimiter
+            capturedField = field
         }
         // Claim before any client callback so a nested event cannot consume this receipt.
         let proof = pendingWordProof
@@ -702,7 +1151,7 @@ class TacitController: IMKInputController {
             // Retain the immutable issued ticket, not an accepted Word-stage receipt.
             let pending = PendingWordProof(session: token, id: id, range: range, word: word,
                                            delimiter: delimiter, dispatchRevision: revision,
-                                           historyRevision: history)
+                                           historyRevision: history, source: localReadSource, captureAccepted: false)
             delayedCapture = pending
             delayedCaptureMovedLeft = false
             scheduleReconversionRead(after: 0.050) { [weak self] in
@@ -712,6 +1161,7 @@ class TacitController: IMKInputController {
         }
         let reply = recent(["type": "capture_ack", "id": id, "stage": stage,
                             "observation": observation.map { $0 as Any } ?? NSNull()])
+        guard uninterrupted() else { return false }
         guard reply?.status == "accepted" else {
             // A failed pending receipt removes only its unacknowledged occurrence when
             // the observed document is otherwise intact. Changed text/access is anomalous.
@@ -726,7 +1176,9 @@ class TacitController: IMKInputController {
         if boundaryPending {
             pendingWordProof = PendingWordProof(session: token, id: id, range: range, word: word,
                                                delimiter: delimiter, dispatchRevision: revision,
-                                               historyRevision: history)
+                                               historyRevision: history, source: localReadSource, captureAccepted: false)
+        } else if boundary, capturedField != nil {
+            return bindCommittedField(input, token, acceptPending: false)
         }
         return true
     }
@@ -736,8 +1188,124 @@ class TacitController: IMKInputController {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
     }
 
+    /// Bind only the originally captured field and occurrence, before forwarding a key.
+    /// Missing/foreign agreement retires authority; it never falls back to native reads.
+    private func bindCommittedField(_ input: IMKTextInput, _ token: Session,
+                                    acceptPending: Bool = true, retainPendingForLeft: Bool = false) -> Bool {
+        guard let field = capturedField else { return true }
+        let dispatch = dispatchRevision, history = historyRevision
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: dispatch, history: history) }
+        func uninterrupted() -> Bool {
+            current(token) && dispatchRevision == dispatch && historyRevision == history
+        }
+        let wasApplying = applying, wasReading = deleteReading
+        applying = true
+        deleteReading = true
+        defer {
+            if uninterrupted() { applying = wasApplying; deleteReading = wasReading }
+        }
+        guard field.session.owner == token.owner, field.session.generation == token.generation,
+              field.history == history, let occurrence = field.occurrence,
+              let wordRange = field.wordRange, let word = field.word, field.delimiter == " ",
+              wordRange.length == word.utf16.count else {
+            if uninterrupted() { invalidateHistory() }
+            return false
+        }
+        let range = NSRange(location: wordRange.location, length: wordRange.length + 1)
+        let caret = NSMaxRange(range)
+        var invalid = false
+        let nativeA = localObservation(input, token, range: range, allowedCarets: [caret],
+                                       onInvalid: { invalid = true })
+        guard uninterrupted() else { return false }
+        let nativeB = localObservation(input, token, range: range, allowedCarets: [caret],
+                                       onInvalid: { invalid = true })
+        guard uninterrupted() else { return false }
+        let tentative = BoundCommittedField(session: token, history: history, reader: field.reader,
+                                            occurrence: occurrence, wordRange: wordRange, right: nil)
+        let source = LocalReadSource.ax(tentative)
+        let a = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
+                                 onInvalid: { invalid = true })
+        guard uninterrupted() else { return false }
+        let b = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
+                                 onInvalid: { invalid = true })
+        guard uninterrupted() else { return false }
+        guard !invalid, let nativeA = nativeA, let nativeB = nativeB, nativeA.matches(nativeB),
+              nativeA.text.utf16.elementsEqual((word + " ").utf16),
+              let a = a, let b = b, a.matches(b), a.matches(nativeA) else {
+            invalidateHistory(); return false
+        }
+        // Probe optional suffix only before publishing the binding. Failure is UNKNOWN,
+        // not EOF; mandatory baseline/focus/caret reads must still succeed afterwards.
+        var right: String?
+        var unrepresentable = false
+        for extra in [1, 2] {
+            guard range.location < NSNotFound - range.length - extra else { invalid = true; break }
+            let wider = NSRange(location: range.location, length: range.length + extra)
+            let x = localObservation(input, token, range: wider, source: source, allowedCarets: [caret],
+                                     required: false, onInvalid: { invalid = true })
+            guard uninterrupted() else { return false }
+            let y = localObservation(input, token, range: wider, source: source, allowedCarets: [caret],
+                                     required: false, onInvalid: { invalid = true })
+            guard uninterrupted() else { return false }
+            for observed in [x, y].compactMap({ $0 }) {
+                if !observed.text.utf16.prefix(range.length).elementsEqual(a.text.utf16) { invalid = true }
+            }
+            if let x = x, let y = y, x.matches(y) {
+                if x.text.unicodeScalars.contains(where: { $0.value == 0xFFFD }) { unrepresentable = true; continue }
+                right = (x.text as NSString).substring(from: range.length)
+                break
+            }
+            if x != nil || y != nil { invalid = true; break }
+        }
+        let baseline = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
+                                        onInvalid: { invalid = true })
+        guard uninterrupted() else { return false }
+        guard !invalid, (!unrepresentable || right != nil), let baseline = baseline, baseline.matches(a) else {
+            invalidateHistory(); return false
+        }
+        let pendingToAccept = acceptPending ? (delayedCapture ?? pendingWordProof) : nil
+        if let pending = pendingToAccept {
+            guard pending.session.owner == token.owner, pending.session.generation == token.generation,
+                  pending.historyRevision == history, pending.dispatchRevision == dispatch,
+                  pending.range == wordRange, pending.word.utf16.elementsEqual(word.utf16) else {
+                invalidateHistory(); return false
+            }
+            let ack = recent(["type": "capture_committed", "id": pending.id,
+                              "moved_left": false, "observation": nativeA.json])
+            guard uninterrupted() else { return false }
+            guard ack?.status == "accepted" else { invalidateHistory(); return false }
+            delayedCapture = nil
+            delayedCaptureMovedLeft = false
+            boundaryPending = false
+            pendingWordProof = nil
+        }
+        localReadSource = .ax(BoundCommittedField(session: token, history: history, reader: field.reader,
+                                                 occurrence: occurrence, wordRange: wordRange, right: right))
+        if retainPendingForLeft, let pending = pendingToAccept {
+            // The native word+Space receipt is now accepted. The existing delayed timer
+            // still verifies actual post-Left AX state before releasing queued intent.
+            delayedCapture = PendingWordProof(session: token, id: pending.id, range: pending.range,
+                                             word: pending.word, delimiter: pending.delimiter,
+                                             dispatchRevision: dispatch, historyRevision: history,
+                                             source: localReadSource, captureAccepted: true)
+        }
+        return true
+    }
+
+    private func sourceSelection(_ input: IMKTextInput, _ token: Session,
+                                 source: LocalReadSource) -> NSRange? {
+        switch source {
+        case .native: return input.selectedRange()
+        case .ax(let bound):
+            guard bound.session.owner == token.owner, bound.session.generation == token.generation,
+                  bound.history == historyRevision, capturedField?.occurrence == bound.occurrence else { return nil }
+            return bound.reader.selectedRange()
+        }
+    }
+
     private func localObservation(_ input: IMKTextInput, _ token: Session,
-                                  range: NSRange, allowedCarets: Set<Int>? = nil,
+                                  range: NSRange, source: LocalReadSource = .native,
+                                  allowedCarets: Set<Int>? = nil, required: Bool = true,
                                   onInvalid: (() -> Void)? = nil) -> LocalObservation? {
         let dispatch = dispatchRevision, history = historyRevision
         func uninterrupted() -> Bool {
@@ -747,34 +1315,87 @@ class TacitController: IMKInputController {
         let access = hasAccess(input, token)
         guard uninterrupted() else { return nil }
         guard access == true else { onInvalid?(); return nil }
-        let selected = input.selectedRange()
+        let selected = sourceSelection(input, token, source: source)
         guard uninterrupted() else { return nil }
         let marked = input.markedRange()
         guard uninterrupted() else { return nil }
-        guard let selection = RecentRange(selected), selection.length == 0,
+        guard let selected = selected, let selection = RecentRange(selected), selection.length == 0,
               allowedCarets.map({ $0.contains(selected.location) }) ?? true,
               RecentRange.isAbsentMark(marked) else { onInvalid?(); return nil }
-        let observation = LocalObservation.read(range: range, selected: selected, marked: marked) {
-            input.string(from: $0, actualRange: &$1)
+        let observation = LocalObservation.read(range: range, selected: selected, marked: marked) { range, actual in
+            switch source {
+            case .native: return input.string(from: range, actualRange: &actual)
+            case .ax(let bound):
+                guard let text = bound.reader.string(in: range), uninterrupted() else { return nil }
+                actual = range
+                return text
+            }
         }
-        return uninterrupted() ? observation : nil
+        guard uninterrupted() else { return nil }
+        if case .ax(let bound) = source {
+            let after = sourceSelection(input, token, source: source)
+            guard uninterrupted() else { return nil }
+            guard after == selected else { onInvalid?(); return nil }
+            let afterMark = input.markedRange()
+            guard uninterrupted() else { return nil }
+            guard RecentRange.isAbsentMark(afterMark) else { onInvalid?(); return nil }
+            let afterAccess = hasAccess(input, token)
+            guard uninterrupted() else { return nil }
+            guard afterAccess == true else { onInvalid?(); return nil }
+            // Native getters can reenter and change AX focus or text without changing
+            // our dispatch revision. No native callback follows this final AX check.
+            let finalSelection = sourceSelection(input, token, source: source)
+            guard uninterrupted() else { return nil }
+            guard finalSelection == selected else { onInvalid?(); return nil }
+            if let observation = observation {
+                let final = LocalObservation.read(range: range, selected: selected, marked: afterMark) { range, actual in
+                    guard let text = bound.reader.string(in: range), uninterrupted() else { return nil }
+                    actual = range
+                    return text
+                }
+                guard uninterrupted() else { return nil }
+                let finalAfter = sourceSelection(input, token, source: source)
+                guard uninterrupted() else { return nil }
+                guard finalAfter == selected, let final = final, final.matches(observation) else {
+                    onInvalid?(); return nil
+                }
+            } else if required { onInvalid?() }
+        }
+        return observation
     }
 
-    private func settleCommittedCapture(_ input: IMKTextInput, _ pending: PendingWordProof, final: Bool) {
-        let token = pending.session
-        func uninterrupted() -> Bool {
-            current(token) && delayedCapture?.id == pending.id &&
-                dispatchRevision == pending.dispatchRevision && historyRevision == pending.historyRevision
+    private func settleCommittedCapture(_ input: IMKTextInput, _ ticket: PendingWordProof, final: Bool) {
+        let token = ticket.session
+        let field = capturedField
+        func invalidateHistory() {
+            self.invalidateHistory(field, dispatch: ticket.dispatchRevision, history: ticket.historyRevision)
         }
-        guard uninterrupted(), !pending.delimiter.isEmpty else { return }
+        func uninterrupted() -> Bool {
+            current(token) && delayedCapture?.id == ticket.id &&
+                dispatchRevision == ticket.dispatchRevision && historyRevision == ticket.historyRevision
+        }
+        guard uninterrupted(), let active = delayedCapture, !active.delimiter.isEmpty else { return }
+        // Timers retain their original ticket; use the same ticket's updated bound source.
+        let pending = active
+        switch retireLeadingMarker(input, token, pending: pending) {
+        case .interrupted: return
+        case .retired:
+            let execute = queuedExplicitCycle
+            queuedExplicitCycle = false
+            if execute { _ = dispatchCycle(input, token, allowLocal: true) }
+            return
+        case .unchanged: break
+        }
         let range = NSRange(location: pending.range.location,
                             length: pending.range.length + pending.delimiter.utf16.count)
         let movedLeft = delayedCaptureMovedLeft
         let caret = NSMaxRange(range) - (movedLeft ? 1 : 0)
         var invalid = movedLeft && pending.delimiter != " "
-        let first = localObservation(input, token, range: range, allowedCarets: [caret], onInvalid: { invalid = true })
+        let first = localObservation(input, token, range: range, source: pending.source,
+                                     allowedCarets: [caret], onInvalid: { invalid = true })
         guard uninterrupted() else { return }
-        let second = localObservation(input, token, range: range, allowedCarets: [caret], onInvalid: { invalid = true })
+        let second = localObservation(input, token, range: range, source: pending.source,
+                                      allowedCarets: [caret], onInvalid: { invalid = true })
         guard uninterrupted() else { return }
         if invalid || movedLeft != delayedCaptureMovedLeft || [first, second].compactMap({ $0 }).contains(where: {
             !$0.text.utf16.elementsEqual((pending.word + pending.delimiter).utf16) ||
@@ -783,10 +1404,13 @@ class TacitController: IMKInputController {
         if let first = first, let second = second, first.matches(second),
            first.text.utf16.elementsEqual((pending.word + pending.delimiter).utf16),
            first.selected.native == NSRange(location: caret, length: 0) {
-            let ack = recent(["type": "capture_committed", "id": pending.id,
-                              "moved_left": movedLeft, "observation": first.json])
-            guard uninterrupted() else { return }
-            guard ack?.status == "accepted" else { invalidateHistory(); return }
+            if !pending.captureAccepted {
+                let ack = recent(["type": "capture_committed", "id": pending.id,
+                                  "moved_left": movedLeft, "observation": first.json])
+                guard uninterrupted() else { return }
+                guard ack?.status == "accepted" else { invalidateHistory(); return }
+                guard bindCommittedField(input, token, acceptPending: false), uninterrupted() else { return }
+            }
             let execute = queuedExplicitCycle
             delayedCapture = nil
             delayedCaptureMovedLeft = false
@@ -806,20 +1430,29 @@ class TacitController: IMKInputController {
         guard current(token), !applying, localEdit == nil, delayedCapture == nil,
               composition.markedText == nil, !historicalOpen else { return .failed }
         let dispatch = dispatchRevision, history = historyRevision
+        let field = capturedField
+        var invalidationDispatch = dispatch
+        func invalidateHistory() { self.invalidateHistory(field, dispatch: invalidationDispatch, history: history) }
         func uninterrupted() -> Bool {
             current(token) && dispatchRevision == dispatch && historyRevision == history
         }
-        let selected = input.selectedRange()
-        guard uninterrupted(), let selection = RecentRange(selected) else { return .failed }
+        let selected = sourceSelection(input, token, source: localReadSource)
+        guard uninterrupted() else { return .failed }
+        guard let selected = selected, let selection = RecentRange(selected), selection.length == 0 else {
+            invalidateHistory(); return .failed
+        }
         let target = recent(["type": "local_read", "selected": selection.json])
         guard uninterrupted() else { return .failed }
-        if target?.status == "none" || target?.status == "disabled" { return .none }
+        if target?.status == "none" || target?.status == "disabled" {
+            if case .ax = localReadSource { invalidateHistory(); return .failed }
+            return .none
+        }
         guard target?.status == "local_target", let window = target?.range?.native else {
             invalidateHistory(); return .failed
         }
-        let first = localObservation(input, token, range: window)
+        let first = localObservation(input, token, range: window, source: localReadSource)
         guard uninterrupted() else { return .failed }
-        let second = localObservation(input, token, range: window)
+        let second = localObservation(input, token, range: window, source: localReadSource)
         guard uninterrupted() else { return .failed }
         guard let before = first, let second = second, before.matches(second), before.selected == selection else {
             invalidateHistory(); return .failed
@@ -834,6 +1467,11 @@ class TacitController: IMKInputController {
               caret == range.location + text.utf16.count else {
             invalidateHistory(); return .failed
         }
+        if case .ax(let bound) = localReadSource {
+            guard bound.session.owner == token.owner, bound.session.generation == token.generation,
+                  bound.history == history, capturedField?.occurrence == bound.occurrence,
+                  range == bound.wordRange else { invalidateHistory(); return .failed }
+        }
         let expected = (before.text as NSString).replacingCharacters(
             in: NSRange(location: range.location - window.location, length: range.length), with: text)
         let resultWindow = NSRange(location: window.location, length: expected.utf16.count)
@@ -841,15 +1479,19 @@ class TacitController: IMKInputController {
             invalidateHistory(); return .failed
         }
         dispatchRevision &+= 1
+        invalidationDispatch = dispatchRevision
         let pending = PendingLocalEdit(session: token, id: id, range: resultWindow, expected: expected,
-                                       before: before, caret: caret, dispatchRevision: dispatchRevision, historyRevision: history)
+                                       before: before, caret: caret, dispatchRevision: dispatchRevision, historyRevision: history,
+                                       source: localReadSource, replacementRange: range, replacementLength: text.utf16.count)
         localEdit = pending
         applying = true
         deferredCommit = false
         input.insertText(text, replacementRange: range)
         guard current(token) else { return .failed }
+        guard dispatchRevision == pending.dispatchRevision, historyRevision == pending.historyRevision,
+              localEdit?.id == id else { return .failed }
         applying = false
-        guard localEdit?.id == id, !deferredCommit else {
+        guard !deferredCommit else {
             deferredCommit = false
             invalidateHistory(); return .failed
         }
@@ -859,17 +1501,21 @@ class TacitController: IMKInputController {
 
     private func settleLocalEdit(_ input: IMKTextInput, _ pending: PendingLocalEdit, attempt: Int) {
         let token = pending.session
+        let field = capturedField
+        func invalidateHistory() {
+            self.invalidateHistory(field, dispatch: pending.dispatchRevision, history: pending.historyRevision)
+        }
         func uninterrupted() -> Bool {
             current(token) && localEdit?.id == pending.id &&
                 dispatchRevision == pending.dispatchRevision && historyRevision == pending.historyRevision
         }
         guard uninterrupted() else { return }
         var invalid = false
-        let first = localObservation(input, token, range: pending.range,
+        let first = localObservation(input, token, range: pending.range, source: pending.source,
                                      allowedCarets: [pending.caret, pending.before.selected.location],
                                      onInvalid: { invalid = true })
         guard uninterrupted() else { return }
-        let second = localObservation(input, token, range: pending.range,
+        let second = localObservation(input, token, range: pending.range, source: pending.source,
                                      allowedCarets: [pending.caret, pending.before.selected.location],
                                      onInvalid: { invalid = true })
         guard uninterrupted() else { return }
@@ -892,7 +1538,20 @@ class TacitController: IMKInputController {
             let ack = recent(["type": "local_ack", "id": pending.id, "observation": first.json])
             guard uninterrupted() else { return }
             localEdit = nil
-            if ack?.status != "accepted" { invalidateHistory() }
+            guard ack?.status == "accepted" else { invalidateHistory(); return }
+            if case .ax(let bound) = pending.source {
+                guard bound.wordRange == pending.replacementRange else { invalidateHistory(); return }
+                let newRange = NSRange(location: bound.wordRange.location, length: pending.replacementLength)
+                localReadSource = .ax(BoundCommittedField(session: bound.session, history: bound.history,
+                                                         reader: bound.reader, occurrence: bound.occurrence,
+                                                         wordRange: newRange, right: bound.right))
+                if var field = capturedField {
+                    field.wordRange = newRange
+                    field.word = (pending.expected as NSString).substring(
+                        with: NSRange(location: newRange.location - pending.range.location, length: newRange.length))
+                    capturedField = field
+                }
+            }
         } else if attempt < 2 {
             scheduleReconversionRead(after: attempt == 0 ? 0.050 : 0.150) { [weak self] in
                 self?.settleLocalEdit(input, pending, attempt: attempt + 1)
@@ -1048,8 +1707,35 @@ class TacitController: IMKInputController {
                         let marked = input.markedRange()
                         guard current(token) else { return consumed }
                         start = InputTextContext(selected: selected, marked: marked).replacementStart
+                        // Capture the ORIGINAL field before the first native mark. No text
+                        // is read here and no AX/native coordinate agreement is assumed.
+                        capturedField = nil
+                        localReadSource = .native
+                        committedAuthorityRetired = false
+                        if let start = start, selected == NSRange(location: start, length: 0),
+                           RecentRange(selected) != nil, RecentRange.isAbsentMark(marked),
+                           let bundle = nativeBundle {
+                            let revision = dispatchRevision, history = historyRevision
+                            let reader = captureCommittedTextReader(expectedBundle: bundle)
+                            guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                            if let reader = reader {
+                                let originalSelection = input.selectedRange()
+                                guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                                let originalMark = input.markedRange()
+                                guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                                guard originalSelection == selected, RecentRange.isAbsentMark(originalMark) else {
+                                    committedAuthorityRetired = true
+                                    discard(token); return consumed
+                                }
+                                capturedField = CapturedField(session: token, history: history, reader: reader,
+                                                              originalStart: start)
+                            }
+                        }
                     } else {
                         start = nil
+                        capturedField = nil
+                        localReadSource = .native
+                        committedAuthorityRetired = false
                     }
                 }
                 guard current(token) else { return consumed }
@@ -1084,7 +1770,7 @@ class TacitController: IMKInputController {
         let commit = deferredCommit && composition.markedText != nil
         deferredCommit = false
         applying = false
-        if commit { commitComposition(input) }
+        if commit { commitComposition(input, terminating: true) }
         return consumed
     }
 }
