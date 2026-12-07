@@ -642,7 +642,7 @@ impl InputSession {
                     && self
                         .last_commit
                         .as_ref()
-                        .is_some_and(|c| c.language != c.committed_as)
+                        .is_some_and(|c| c.language != c.decided)
                 {
                     self.close_flip_window();
                 }

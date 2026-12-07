@@ -38,6 +38,14 @@ GitHub 릴리스 노트가 되고 대시보드의 업데이트 탭에도 그대�
 - macOS에서 단어 보관·일반 입력 문맥·이전 단어 재변환을 위한 문서 조회 중 입력 처리가 재진입해도 같은 입력창의 새 조합을 보존하도록 고쳤습니다.
 - macOS 이전 단어 재변환에서 실제 조합이 올바른 범위에 있어도 IMK 프록시의 범위 응답이 어긋나면 취소·순환이 끊기던 문제를 고쳤습니다. Tacit이 소유한 범위와 정확한 문서 검증을 사용하며 [지원 조건과 한계](docs/ko/troubleshooting.md#q-macos의-이전-단어가-안-열리거나-이력이-사라지는-이유는-무엇인가요)는 유지합니다.
 - macOS 조합 표시에 명시적 밑줄 속성을 사용해 IMK가 요청한 단어 끝 캐럿을 단어 전체 선택으로 바꾸지 않도록 했습니다.
+
+## [0.10.11] - 2026-12-06
+
+### 수정
+
+- Windows 설치기의 사용자 프로필 활성화(`EnableForUser`)가 PowerShell 7에서 `rundll32.exe` 인자 파싱 오류(`Missing entry: $dll64,`)로 실패하던 문제를 고쳤습니다.
+- 단어 확정 직후 되돌리기 창 안에서 교정을 원래 언어로 되돌리거나 다른 언어로 바꿀 때, 중간 선택의 단어 형태(shape)·어간 근거가 남지 않고 창이 닫힌 뒤 최종 선택 한 번만 학습되도록 고쳤습니다.
+- Windows 한/영 키 전역 훅과 텍스트 서비스가 Samsung Multi Control, 포인터가 고정된 원격 제어 상태, 시스템 입력기 사용·비활성 앱, 일시 정지 상태에서는 한/영 키를 가로채지 않고 원래 키를 그대로 전달하도록 고쳤습니다.
 - 다른 단어 뒤에 입력한 숫자를 포함해, 숫자 문맥이 바로 뒤 단어에 전달되도록 고쳐 `10cm`, `10fps` 같은 단위 입력이 라틴 표기를 유지합니다. 조합 중인 접미사를 지웠을 때는 숫자 문맥을 보존하고, 문맥 변경이나 내부 단어 분리 뒤에는 무관한 입력에 이어지지 않도록 했습니다.
 - 입력 문자열과 문맥이 유지된 명시적 언어 교정은 실제로 화면에 보였던 언어를 기준으로 학습합니다. 확정용 재판별 때문에 교정을 학습하지 못하거나, 원래 표시로 돌아온 선택을 잘못 학습하던 문제를 고쳤습니다. 교정 후 입력을 편집한 경우의 판별과 일반 확정 동작은 유지합니다.
 
@@ -478,7 +486,8 @@ GitHub 릴리스 노트가 되고 대시보드의 업데이트 탭에도 그대�
 
 - 첫 공개: Windows용 영어·한국어 자동 판별 입력기(TSF), Tab 자동완성, 앱별 규칙, 카카오톡 호환.
 
-[Unreleased]: https://github.com/iamallyouneed/tacit/compare/v0.10.10...HEAD
+[Unreleased]: https://github.com/iamallyouneed/tacit/compare/v0.10.11...HEAD
+[0.10.11]: https://github.com/iamallyouneed/tacit/compare/v0.10.10...v0.10.11
 [0.10.10]: https://github.com/iamallyouneed/tacit/compare/v0.10.9...v0.10.10
 [0.10.9]: https://github.com/iamallyouneed/tacit/compare/v0.10.8...v0.10.9
 [0.10.8]: https://github.com/iamallyouneed/tacit/compare/v0.10.7...v0.10.8

@@ -38,6 +38,14 @@ The macOS reconversion changes below remain development work, not a verified Dis
 - macOS now preserves newer same-field composition when document reads for word capture, ordinary input context or historical reconversion reenter input handling.
 - Fixed macOS recent-word reconversion losing cancellation/cycling when the IMK proxy reports an offset range despite a correctly placed host mark. Tacit uses its owned range and exact document validation, retaining the [support requirements and limits](docs/en/troubleshooting.md#q-why-wont-an-earlier-macos-word-reopen-or-why-did-its-history-disappear).
 - macOS composition now uses explicit underline attributes so IMK preserves the requested end caret instead of selecting the whole word.
+
+## [0.10.11] - 2026-12-06
+
+### Fixed
+
+- Fixed the Windows installer's per-user profile activation (`EnableForUser`) failing under PowerShell 7 with a `rundll32.exe` argument parsing error (`Missing entry: $dll64,`).
+- Deferred learning for boundary-committed words until the post-commit undo window closes, so reversing a correction or switching to another language records only the final choice without leaving intermediate shape or stem evidence.
+- Updated the Windows Han/Eng global hook and text service to pass the key through untouched for Samsung Multi Control, pointer-trapped remote control sessions, apps configured as disabled or system-IME, and paused fields.
 - Digits now supply their context to the following word, including after another word, so units such as `10cm` and `10fps` keep their Latin reading. Deleting an owned suffix preserves its numeric origin, while context changes and internal word splits prevent that origin from leaking to unrelated text.
 - Explicit language corrections on unchanged input and context now learn against the reading actually shown. Hidden final scoring no longer prevents those corrections from being learned or treats a return to the original reading as a new correction. Existing scoring after editing a forced word and ordinary confirmation behavior are preserved.
 
@@ -478,7 +486,8 @@ This version is **0.8.0**, not 0.7.1, because the pack file format changed. Pack
 
 - First release: English/Korean auto-decision input method for Windows (TSF), Tab completion, per-app rules, KakaoTalk compatibility.
 
-[Unreleased]: https://github.com/iamallyouneed/tacit/compare/v0.10.10...HEAD
+[Unreleased]: https://github.com/iamallyouneed/tacit/compare/v0.10.11...HEAD
+[0.10.11]: https://github.com/iamallyouneed/tacit/compare/v0.10.10...v0.10.11
 [0.10.10]: https://github.com/iamallyouneed/tacit/compare/v0.10.9...v0.10.10
 [0.10.9]: https://github.com/iamallyouneed/tacit/compare/v0.10.8...v0.10.9
 [0.10.8]: https://github.com/iamallyouneed/tacit/compare/v0.10.7...v0.10.8

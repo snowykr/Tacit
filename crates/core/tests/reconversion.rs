@@ -197,6 +197,46 @@ impl Rig {
     }
 }
 
+#[test]
+fn idle_commit_settles_preboundary_choice_only_after_capture_and_once() {
+    for return_to_origin in [false, true] {
+        let mut r = Rig::new();
+        for ch in "gksrmf".chars() {
+            assert!(r.session.handle(Key::Letter(ch), &mut r.doc));
+        }
+        assert!(r.session.handle(Key::Cycle, &mut r.doc));
+        assert_eq!(r.doc.text, "gksrmf");
+        assert!(!r.session.handle(Key::Printable(' '), &mut r.doc));
+        r.capture(CaptureStage::Word);
+        assert_eq!(
+            r.session.recent_request(RecentRequest::IdleCommit),
+            RecentReply::Accepted
+        );
+        assert!(r.engine.pending().is_empty());
+        assert!(r.session.has_flip_window());
+        r.doc.insert_text(" ", None);
+        r.capture(CaptureStage::Boundary);
+        if return_to_origin {
+            assert!(r.session.handle(Key::Cycle, &mut r.doc));
+            assert_eq!(r.doc.text, "한글 ");
+            r.capture(CaptureStage::Boundary);
+        }
+        assert_eq!(
+            r.session.recent_request(RecentRequest::IdleCommit),
+            RecentReply::Accepted
+        );
+        assert_eq!(r.engine.pending().is_empty(), return_to_origin);
+        let pending = r.engine.pending();
+        assert_eq!(
+            r.session.recent_request(RecentRequest::IdleCommit),
+            RecentReply::Accepted
+        );
+        r.session.commit(&mut r.doc);
+        drop(r.session);
+        assert_eq!(r.engine.pending(), pending);
+    }
+}
+
 fn local_window(r: &mut Rig) -> RecentRange {
     let RecentReply::LocalTarget { range } = r.session.recent_request(RecentRequest::LocalRead {
         selected: r.doc.selected,
