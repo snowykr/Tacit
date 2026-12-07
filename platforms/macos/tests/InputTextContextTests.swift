@@ -1,4 +1,5 @@
 import Foundation
+import ApplicationServices
 
 @main
 struct InputTextContextTests {
@@ -24,7 +25,46 @@ struct InputTextContextTests {
         testTakeMarkedTextIsSingleUseAndClearsOrigin()
         testEmptyMarkEndsCompositionAndClearsOrigin()
         testCompositionStateIsInstanceLocal()
+        testAXSelectionDecodingRejectsInvalidTypesAndRanges()
+        testAXTextDecodingRequiresBoundedExactUTF16()
         print("InputTextContext tests passed.")
+    }
+
+    private static func testAXSelectionDecodingRejectsInvalidTypesAndRanges() {
+        precondition(AXCommittedTextReader.selection(from: "not an AXValue" as CFString) == nil)
+        precondition(AXCommittedTextReader.selection(from: kCFBooleanTrue!) == nil)
+        var point = CGPoint(x: 1, y: 2)
+        precondition(AXCommittedTextReader.selection(from: AXValueCreate(.cgPoint, &point)!) == nil)
+        for range in [CFRange(location: 2, length: 0), CFRange(location: 1, length: 2)] {
+            var encoded = range
+            let decoded = AXCommittedTextReader.selection(from: AXValueCreate(.cfRange, &encoded)!)
+            expectRange(decoded, NSRange(location: range.location, length: range.length), "exact AX UTF-16 selection")
+        }
+        for range in [CFRange(location: -1, length: 0), CFRange(location: 0, length: -1),
+                      CFRange(location: NSNotFound, length: 0), CFRange(location: 0, length: NSNotFound),
+                      CFRange(location: NSNotFound - 1, length: 2)] {
+            var encoded = range
+            precondition(AXCommittedTextReader.selection(from: AXValueCreate(.cfRange, &encoded)!) == nil,
+                         "invalid AX ranges must not enter native coordinates")
+        }
+    }
+
+    private static func testAXTextDecodingRequiresBoundedExactUTF16() {
+        let emoji = "😀" as CFString
+        let pair = NSRange(location: 7, length: 2)
+        precondition(AXCommittedTextReader.text(from: emoji, in: pair) == "😀")
+        precondition(AXCommittedTextReader.text(from: emoji, in: NSRange(location: 7, length: 1)) == nil)
+        precondition(AXCommittedTextReader.text(from: emoji, in: NSRange(location: 7, length: 3)) == nil)
+        precondition(AXCommittedTextReader.text(from: kCFBooleanTrue!, in: pair) == nil)
+        precondition(AXCommittedTextReader.text(from: "" as CFString, in: NSRange(location: -1, length: 0)) == nil)
+        precondition(AXCommittedTextReader.text(from: "" as CFString, in: NSRange(location: NSNotFound, length: 0)) == nil)
+        precondition(AXCommittedTextReader.text(from: "" as CFString,
+                                              in: NSRange(location: NSNotFound - 1, length: 2)) == nil)
+        let limit = String(repeating: "가", count: 4098) as CFString
+        precondition(AXCommittedTextReader.text(from: limit, in: NSRange(location: 0, length: 4098)) != nil)
+        let oversized = String(repeating: "가", count: 4099) as CFString
+        precondition(AXCommittedTextReader.text(from: oversized, in: NSRange(location: 0, length: 4099)) == nil,
+                     "even exact strings above the bounded AX read ceiling are rejected")
     }
 
     private static func testSelectedRangeInsideMarkedRange() {

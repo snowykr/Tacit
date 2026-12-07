@@ -31,6 +31,8 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     NSTextView *_textView;
     NSRange _nativeMarkedRange;
     NSRange _nativeSelection;
+    NSString *_readbackText;
+    NSRange _readbackSelection;
     NSRange _lastSubstringRange;
     NSUInteger _selectionReadCount;
     NSUInteger _markedRangeReadCount;
@@ -216,6 +218,14 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     }
 }
 
+- (void)setReadbackText:(NSString *)text selection:(NSRange)selection {
+    if (text != nil) {
+        ValidateRange(selection, text.length);
+    }
+    _readbackText = [text copy];
+    _readbackSelection = selection;
+}
+
 - (void)resetReadCounts {
     _selectionReadCount = 0;
     _markedRangeReadCount = 0;
@@ -261,6 +271,9 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     _selectionReadCount += 1;
     if (_coordinatesUnavailable) {
         return RecordingNoRange();
+    }
+    if (_readbackText != nil) {
+        return _readbackSelection;
     }
     if (_textView != nil) {
         return _textView.selectedRange;
@@ -312,20 +325,21 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     }
     NSRange returnedRange = range;
     NSAttributedString *substring;
-    if (_textView == nil && !_conformingRangeReadEchoes && _nativeMarkedRange.location != NSNotFound) {
+    if (_readbackText == nil && _textView == nil && !_conformingRangeReadEchoes && _nativeMarkedRange.location != NSNotFound) {
         substring = [[NSAttributedString alloc] initWithString:@"wrong host echo"];
     } else {
-        NSUInteger length = self.documentText.length;
+        NSString *text = _readbackText != nil ? _readbackText : self.documentText;
+        NSUInteger length = text.length;
         if (range.location > length || range.length > length - range.location) {
             return nil;
         }
-        if (_textView != nil) {
+        if (_textView != nil && _readbackText == nil) {
             // NSTextView's NSTextInputClient read is the public AppKit equivalent
             // of IMKTextInput's stringFromRange:actualRange:. Keep its real receipt.
             returnedRange = RecordingNoRange();
             substring = [_textView attributedSubstringForProposedRange:range actualRange:&returnedRange];
         } else {
-            substring = [[NSAttributedString alloc] initWithString:[_text substringWithRange:range]];
+            substring = [[NSAttributedString alloc] initWithString:[text substringWithRange:range]];
         }
     }
     if (substring == nil) {
@@ -351,7 +365,8 @@ static void ValidateRange(NSRange range, NSUInteger length) {
     [self invokeReadCallback];
     [self requireTextViewMainThread];
     _lengthReadCount += 1;
-    return _coordinatesUnavailable || !_documentAccessSupported ? NSNotFound : (NSInteger)self.documentText.length;
+    return _coordinatesUnavailable || !_documentAccessSupported ? NSNotFound :
+        (NSInteger)(_readbackText != nil ? _readbackText.length : self.documentText.length);
 }
 
 - (NSString *)stringFromRange:(NSRange)range actualRange:(NSRangePointer)actualRange {

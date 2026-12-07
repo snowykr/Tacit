@@ -1,4 +1,151 @@
-import Foundation
+import Cocoa
+import ApplicationServices
+import Carbon.HIToolbox
+
+/// Read-only, document-relative UTF-16 access to one original committed-text field.
+protocol CommittedTextReader: AnyObject {
+    func selectedRange() -> NSRange?
+    func string(in range: NSRange) -> String?
+}
+
+/// AX is only a bounded read witness. Native writes remain the controller's IMK work.
+final class AXCommittedTextReader: CommittedTextReader {
+    // Per-message transport timeout, not an aggregate operation deadline.
+    private static let messagingTimeout: Float = 0.020
+    private let element: AXUIElement
+    private let application: NSRunningApplication
+    private let pid: pid_t
+    private let bundle: String
+
+    private init(element: AXUIElement, application: NSRunningApplication, bundle: String) {
+        self.element = element
+        self.application = application
+        pid = application.processIdentifier
+        self.bundle = bundle
+    }
+
+    /// Captures identity/capabilities only, without reading any selection or text.
+    static func capture(expectedBundle: String) -> AXCommittedTextReader? {
+        guard !expectedBundle.isEmpty, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        let applications = NSRunningApplication.runningApplications(withBundleIdentifier: expectedBundle)
+            .filter { !$0.isTerminated }
+        guard applications.count == 1, let application = applications.first,
+              application.processIdentifier > 0, application.bundleIdentifier == expectedBundle,
+              let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier == application.processIdentifier,
+              frontmost.bundleIdentifier == expectedBundle,
+              let element = focusedElement(pid: application.processIdentifier) else { return nil }
+        guard AXUIElementSetMessagingTimeout(element, messagingTimeout) == .success else { return nil }
+        let reader = AXCommittedTextReader(element: element, application: application, bundle: expectedBundle)
+        return reader.hasCapabilities() && reader.isCurrent() ? reader : nil
+    }
+
+    func selectedRange() -> NSRange? {
+        guard isCurrent(), let value = Self.attribute(kAXSelectedTextRangeAttribute, of: element),
+              let range = Self.selection(from: value), isCurrent() else { return nil }
+        return range
+    }
+
+    func string(in range: NSRange) -> String? {
+        guard RecentRange(range) != nil, range.length <= 4098, isCurrent() else { return nil }
+        var requested = CFRange(location: range.location, length: range.length)
+        guard let parameter = AXValueCreate(.cfRange, &requested) else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                        parameter, &value) == .success,
+              let value = value, let text = Self.text(from: value, in: range),
+              isCurrent() else { return nil }
+        return text
+    }
+
+    // Pure decoders are also exercised without querying AX or TCC in unit tests.
+    static func selection(from value: CFTypeRef) -> NSRange? {
+        guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        let axValue = value as! AXValue
+        guard AXValueGetType(axValue) == .cfRange else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(axValue, .cfRange, &range) else { return nil }
+        let native = NSRange(location: range.location, length: range.length)
+        return RecentRange(native) == nil ? nil : native
+    }
+
+    static func text(from value: CFTypeRef, in range: NSRange) -> String? {
+        guard RecentRange(range) != nil, range.length <= 4098,
+              CFGetTypeID(value) == CFStringGetTypeID(), let text = value as? String,
+              text.utf16.count == range.length else { return nil }
+        return text
+    }
+
+    private static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func focusedElement(pid: pid_t) -> AXUIElement? {
+        guard pid > 0 else { return nil }
+        let root = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetMessagingTimeout(root, messagingTimeout) == .success,
+              let value = attribute(kAXFocusedUIElementAttribute, of: root),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private func booleanAttribute(_ name: String) -> Bool {
+        guard let value = Self.attribute(name, of: element),
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return CFBooleanGetValue((value as! CFBoolean))
+    }
+
+    private func applicationIsCurrent() -> Bool {
+        let applications = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+            .filter { !$0.isTerminated }
+        guard !application.isTerminated, application.processIdentifier == pid,
+              application.bundleIdentifier == bundle, applications.count == 1,
+              applications.first?.processIdentifier == pid,
+              let frontmost = NSWorkspace.shared.frontmostApplication,
+              !frontmost.isTerminated, frontmost.processIdentifier == pid,
+              frontmost.bundleIdentifier == bundle else { return false }
+        return true
+    }
+
+    private func isCurrent() -> Bool {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), applicationIsCurrent() else { return false }
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == pid,
+              let focused = Self.focusedElement(pid: pid), CFEqual(element, focused),
+              let roleValue = Self.attribute(kAXRoleAttribute, of: element),
+              CFGetTypeID(roleValue) == CFStringGetTypeID(), let role = roleValue as? String,
+              role == kAXTextFieldRole || role == kAXTextAreaRole,
+              booleanAttribute(kAXEnabledAttribute), booleanAttribute(kAXFocusedAttribute) else { return false }
+        var subrole: CFTypeRef?
+        let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        if subroleResult == .success {
+            guard let subrole = subrole, CFGetTypeID(subrole) == CFStringGetTypeID(),
+                  let name = subrole as? String, name != kAXSecureTextFieldSubrole else { return false }
+        } else if subroleResult != .attributeUnsupported && subroleResult != .noValue {
+            return false
+        }
+        guard let stillFocused = Self.focusedElement(pid: pid), CFEqual(element, stillFocused),
+              AXUIElementGetPid(stillFocused, &elementPID) == .success, elementPID == pid,
+              applicationIsCurrent(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return false }
+        return true
+    }
+
+    private func hasCapabilities() -> Bool {
+        var attributes: CFArray?
+        var parameterized: CFArray?
+        var selectionSettable: DarwinBoolean = false
+        guard AXUIElementCopyAttributeNames(element, &attributes) == .success,
+              let names = attributes as? [String], names.contains(kAXSelectedTextRangeAttribute),
+              AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
+              let parameters = parameterized as? [String], parameters.contains(kAXStringForRangeParameterizedAttribute),
+              AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
+                                            &selectionSettable) == .success, selectionSettable.boolValue else { return false }
+        // Settable-selection metadata is not write permission or IMK/AX coordinate agreement.
+        return true
+    }
+}
 
 /// The start is a document-relative UTF-16 offset, or nil when its identity is unknown.
 struct InputContext {

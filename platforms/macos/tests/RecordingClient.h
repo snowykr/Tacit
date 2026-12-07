@@ -63,6 +63,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSAttributedString *)attributedSubstringFromRange:(NSRange)range;
 /// Simulates same-field caret/selection navigation without changing document contents.
 - (void)setSelection:(NSRange)selection;
+/// Freezes protocol selection, length and substring reads without changing the
+/// actual document/caret or host mutations. nil clears the snapshot; selection
+/// is then ignored. Unavailable coordinates/access, partial reads and wrong
+/// actualRange diagnostics still apply. Marked-range echoes remain unchanged.
+- (void)setReadbackText:(nullable NSString *)text selection:(NSRange)selection NS_SWIFT_NAME(setReadbackText(_:selection:));
 - (void)resetReadCounts;
 - (void)setInsertTextCallback:(void (^ _Nullable)(void))callback;
 /// Runs once on the next capability, identity, range, length, or substring read.
