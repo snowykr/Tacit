@@ -106,21 +106,30 @@ void ts_discard(TacitHandle *h);
        "text":string,"caret":int64}
      {"status":"local_target","range":R} | {"status":"delete_ready","id":string}
      {"status":"rejected","reason":string} | {"status":"error","reason":string}
-   Capture id is a receipt, distinct from stable occurrence. A normal commit first requires
+   Capture id is a receipt, distinct from stable occurrence. The two-stage capture_ack path requires
    exact word acknowledgement after native insertion and no mark. A passed-through delimiter
    then requires word+boundary observation at the next event, never synthetic insertion.
+   Alternatively, capture_committed can verify the settled word plus host Space together
+   without a prior word ack. Set moved_left only for one observed plain Left after Space.
    An immediate flip gets a fresh receipt on the SAME occurrence, directly at boundary stage.
-   Replayed/stale IDs cannot settle a newer operation. Null observations/snapshots report
-   failed native access/application, not success. After rejected validation invalidate rather
+
+   delete_ready authorizes observation of one host Backspace, not a synthetic edit or a
+   completed deletion. Pass the original key through once. Use the returned id to send
+   delimiter_ack with the local postflight observation after delimiter_prepare, or delete_ack
+   with the postflight snapshot after delete_prepare. delimiter_prepare.right may be null
+   when optional right context is unknown; this does not establish document end.
+   Replayed/stale IDs cannot settle a newer operation. Null observations/snapshots in ack
+   requests report failed native access/application, not success. After rejected validation invalidate rather
    than attempting compensating edits or reconstructing ownership from text equality.
 
    For prepare, apply edit synchronously using EXACT document-relative ranged mark/insert,
-   then ack its id with the actual postflight snapshot. For local_prepare, use ranged insert
-   and local_ack with the observed local window instead. Mark uses string-relative end selection (UTF-16 length,0).
+   then ack its id with the actual postflight snapshot. Verify exact text, mark, caret,
+   document-length delta and unchanged bounded outside context. Mark uses string-relative
+   end selection (UTF-16 length,0). For local_prepare, use ranged insert and local_ack with
+   the observed local window (range, text, no mark and caret), not a document length.
    Never translate historical edits to ordinary M/I/B or reinsert delimiters/suffixes. Confirm
    keeps the shown word, cancel restores the pre-open word; both remove the mark and end at
-   the resulting word end before the retained delimiter. Verify exact text, mark, caret,
-   document-length delta and unchanged bounded outside context. Secure/lifecycle changes
+   the resulting word end before the retained delimiter. Secure/lifecycle changes
    invalidate ownership before further reads or mutations. No ABI negotiation or fallback.
 
    Reply is an independent owned NUL-terminated allocation, freed exactly once with
