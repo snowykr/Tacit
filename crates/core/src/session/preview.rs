@@ -35,6 +35,17 @@ pub struct Trace {
 }
 
 impl InputSession {
+    pub(super) fn protects_english_hyphen(&self, keys: &str) -> bool {
+        // Re-scoring before a digit must use the reading before any manual cycle.
+        self.word
+            .correction_origin()
+            .or(self.word.preview_language())
+            == Some(Language::English)
+            && matches!(self.previous_language, None | Some(Language::English))
+            && keys.contains('-')
+            && keys.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+    }
+
     pub(super) fn decide(&mut self, partial: bool) -> Decision {
         let ctx = DecisionContext {
             previous_language: self.previous_language,
@@ -42,7 +53,9 @@ impl InputSession {
             after_digit: self.word_after_digit,
             before_digit: self.word_before_digit,
         };
-        let mut d = self.engine.decide(self.word.keys(), &ctx);
+        let keys = self.word.keys();
+        let protect = self.protects_english_hyphen(keys);
+        let mut d = self.engine.decide_in_session(keys, &ctx, protect);
         // A completed Korean ending on a known English stem must be visible before confirmation.
         if partial
             && d.language == Language::English
@@ -50,12 +63,13 @@ impl InputSession {
             && MixedWord::split(self.word.keys())
                 .is_some_and(|mixed| EnglishModel::shared().is_known_word(&mixed.english))
         {
-            let finished = self.engine.decide(
-                self.word.keys(),
+            let finished = self.engine.decide_in_session(
+                keys,
                 &DecisionContext {
                     partial: false,
                     ..ctx
                 },
+                protect,
             );
             if finished.language == Language::Mixed {
                 d = finished;

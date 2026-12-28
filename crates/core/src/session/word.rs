@@ -6,6 +6,9 @@ use crate::lang::hangul::{HangulComposer, Unit};
 #[derive(Default)]
 pub(super) struct WordState {
     keys: String,
+    /// Byte offsets after confirmed ん in an edited compound, never literal input.
+    #[cfg(feature = "japanese")]
+    pub n_boundaries: Vec<usize>,
     /// Reading actually shown before the first explicit choice, valid until keys/context change.
     correction_origin: Option<Language>,
     /// Clause context retained while a remaining Japanese reading is edited.
@@ -42,6 +45,24 @@ impl WordState {
     pub fn keys_mut(&mut self) -> &mut String {
         self.invalidate_correction_origin();
         &mut self.keys
+    }
+    #[cfg(feature = "japanese")]
+    pub fn kana_keys(&self) -> std::borrow::Cow<'_, str> {
+        Self::marked_keys(&self.keys, &self.n_boundaries)
+    }
+
+    #[cfg(feature = "japanese")]
+    pub fn marked_keys<'a>(keys: &'a str, boundaries: &[usize]) -> std::borrow::Cow<'a, str> {
+        let mut marked = std::borrow::Cow::Borrowed(keys);
+        for &end in boundaries.iter().rev() {
+            if keys
+                .get(..end)
+                .is_some_and(|prefix| prefix.ends_with(['n', 'N']))
+            {
+                marked.to_mut().insert(end, '\'');
+            }
+        }
+        marked
     }
     pub fn correction_origin(&self) -> Option<Language> {
         self.correction_origin

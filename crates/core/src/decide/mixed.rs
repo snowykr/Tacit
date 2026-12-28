@@ -115,6 +115,15 @@ impl SplittingEngine {
 
 impl DecisionEngine for SplittingEngine {
     fn decide(&self, keys: &str, context: &DecisionContext) -> Decision {
+        self.decide_in_session(keys, context, false)
+    }
+
+    fn decide_in_session(
+        &self,
+        keys: &str,
+        context: &DecisionContext,
+        english_hyphen: bool,
+    ) -> Decision {
         // Clean romaji with Japanese on (hasansowo) is Japanese, not English + Hangul.
         #[cfg(feature = "japanese")]
         let romaji = self.japanese.is_some() && RomajiComposer::compose(keys, false).is_clean();
@@ -143,7 +152,7 @@ impl DecisionEngine for SplittingEngine {
                 };
             }
         }
-        self.base.decide(keys, context)
+        self.base.decide_in_session(keys, context, english_hyphen)
     }
 
     fn render(&self, keys: &str, language: Language) -> String {

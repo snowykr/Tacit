@@ -1167,12 +1167,18 @@ fn katakana_and_hiragana_shortcuts() {
     assert_eq!(r.text(), "こーひー hello");
 }
 
-/// The long-vowel mark after a start the English list knows: me, yo and do are English words,
-/// but めーる, よーそろー and どーなつ must still type as Japanese. (macOS Seamtype keeps the
-/// word English here, which leaves those words untypable; this port re-decides with the mark
-/// in the keys instead — see belongs_to_japanese_phrase.)
+/// Strong long-vowel readings still work without Japanese context.
 #[test]
 fn long_vowel_after_a_known_english_word() {
+    for (keys, kana) in [
+        ("me-ru", "めーる"),
+        ("do-natsu", "どーなつ"),
+        ("yo-soro-", "よーそろー"),
+    ] {
+        let mut r = JaRig::new(keys);
+        r.type_(keys);
+        assert_eq!(r.text(), kana, "{keys}");
+    }
     let mut r = JaRig::new("ja-longvowel");
     r.type_("me-ru");
     assert_eq!(r.text(), "めーる");
@@ -1184,17 +1190,389 @@ fn long_vowel_after_a_known_english_word() {
     assert_eq!(r.text(), "めーるよーそろーどーなつ");
 }
 
-/// An English compound whose reading is clean kana leans Japanese at the hyphen and reads back
-/// with one Esc: to-do → とーど → ⎋ → to-do.
+/// English compounds keep the original keys from the first internal hyphen through Enter.
+/// Leading `--` is already delivered to the app, while to-do stays one composition.
 #[test]
-fn clean_kana_english_compound_reads_back_with_escape() {
-    let mut r = JaRig::new("ja-compound");
-    r.type_("to-do");
-    assert_eq!(r.text(), "とーど");
-    r.type_("⎋");
+fn english_hyphen_compounds_keep_original_until_confirmation() {
+    for keys in [
+        "to-do",
+        "no-cache",
+        "foo-bar",
+        "api-key",
+        "user-id",
+        "git-commit",
+        "--no-verify",
+        "to-do-list",
+        "be-to-be",
+        "no-download",
+        "no-data",
+        "api-docs",
+    ] {
+        let mut r = JaRig::new(keys);
+        let leading = keys.len() - keys.trim_start_matches('-').len();
+        let first_internal = leading
+            + keys[leading..]
+                .find('-')
+                .unwrap_or_else(|| panic!("{keys} has no internal hyphen"));
+        for (i, ch) in keys.char_indices() {
+            r.type_(&ch.to_string());
+            if i < leading {
+                assert_eq!(r.text(), &keys[..=i], "{keys} leading hyphen");
+                assert!(
+                    !r.composing() && r.session.keys().is_empty(),
+                    "{keys} leading hyphen must go to the app"
+                );
+            } else if i >= first_internal {
+                assert_eq!(r.text(), &keys[..=i], "{keys} at byte {i}");
+                assert_eq!(r.session.keys(), &keys[leading..=i], "{keys}");
+            }
+        }
+        r.type_("⏎");
+        assert_eq!(r.text(), keys);
+        assert!(!r.composing());
+
+        let mut r = JaRig::new(&format!("after-english-{keys}"));
+        r.type_("hello ");
+        r.type_(keys);
+        assert_eq!(r.text(), format!("hello {keys}"));
+    }
+}
+
+#[test]
+fn hyphens_previously_passed_to_the_app_remain_boundaries() {
+    for (before, after) in [
+        ("co", "op"),
+        ("react", "dom"),
+        ("API", "key"),
+        ("to⎋⎋⎋", "do"),
+    ] {
+        let mut r = JaRig::new(&format!("boundary-{after}"));
+        r.type_(before);
+        let shown = r.text();
+        assert_eq!(shown, before.trim_end_matches('⎋'));
+        assert!(!r.key(Key::Printable('-')));
+        assert!(!r.composing() && r.session.keys().is_empty());
+        r.field.insert_text("-", None);
+        r.type_(after);
+        assert_eq!(r.text(), format!("{shown}-{after}"));
+    }
+}
+
+#[test]
+fn english_hyphen_edit_and_confirm() {
+    let mut r = JaRig::new("ja-hyphen-to-do-compose");
+    for (i, ch) in "to-do".char_indices() {
+        r.type_(&ch.to_string());
+        let prefix = &"to-do"[..=i];
+        assert_eq!(r.text(), prefix);
+        assert_eq!(r.session.keys(), prefix);
+        assert!(r.composing());
+    }
+    r.type_("⌫");
+    assert_eq!(r.text(), "to-d");
+    assert_eq!(r.session.keys(), "to-d");
+    assert!(r.composing());
+    r.type_("o");
     assert_eq!(r.text(), "to-do");
+    assert_eq!(r.session.keys(), "to-do");
     r.type_("⏎");
     assert_eq!(r.text(), "to-do");
+    assert!(!r.composing());
+
+    // Space yields one ordinary space, not a candidate list, and . or 1 stays literal.
+    let mut r = JaRig::new("ja-hyphen-to-do-space");
+    r.type_("to-do ");
+    assert_eq!(r.text(), "to-do ");
+    assert!(r.session.conversion().is_none());
+    assert!(!r.composing());
+    assert!(r.key(Key::Escape));
+    assert_eq!(r.text(), "とーど ");
+    for (name, suffix, expected) in [("dot", ".", "to-do."), ("digit", "1", "to-do1")] {
+        let mut r = JaRig::new(&format!("ja-hyphen-to-do-{name}"));
+        r.type_("to-do");
+        r.type_(suffix);
+        assert_eq!(r.text(), expected);
+        assert!(r.session.conversion().is_none());
+        assert!(!r.composing());
+    }
+}
+
+#[test]
+fn double_hyphen_preserves_surrounding_text_and_caret() {
+    let mut r = JaRig::new("ja-hyphen-double");
+    r.field.insert_text("앞𐐀  뒤", None);
+    r.field.cursor = "앞𐐀 ".encode_utf16().count();
+    for (i, ch) in "a--b".char_indices() {
+        r.type_(&ch.to_string());
+        let prefix = &"a--b"[..=i];
+        assert_eq!(r.text(), format!("앞𐐀 {prefix} 뒤"));
+        assert_eq!(
+            r.field.cursor,
+            format!("앞𐐀 {prefix}").encode_utf16().count()
+        );
+        if i == 2 {
+            assert!(!r.composing() && r.session.keys().is_empty());
+        }
+    }
+    r.type_("⏎");
+    assert_eq!(r.text(), "앞𐐀 a--b 뒤");
+    assert_eq!(r.field.cursor, "앞𐐀 a--b".encode_utf16().count());
+    assert!(!r.composing());
+}
+
+const AMBIGUOUS_COMPOUNDS: [(&str, &str); 2] = [("to-do", "とーど"), ("mo-do", "もーど")];
+
+#[test]
+fn hyphen_cycle_and_return_to_original_do_not_teach() {
+    for langs in [
+        Languages::legacy(true),
+        Languages::from_ids(&["en", "ja"]).unwrap(),
+    ] {
+        for (keys, kana) in AMBIGUOUS_COMPOUNDS {
+            let engine = make_engine(None, &langs);
+            let mut r = persistent_ja_rig(engine.clone());
+            r.type_(keys);
+            assert_eq!(r.text(), keys);
+            assert!(r.key(Key::Escape));
+            assert_eq!(r.text(), kana);
+            assert!(r.key(Key::Escape));
+            r.type_("⏎");
+            assert_eq!(r.text(), keys);
+            assert!(engine.pending().is_empty() && engine.learned().is_empty());
+        }
+    }
+}
+
+#[test]
+fn hyphen_digit_boundary_uses_the_same_correction_origin_on_both_sides() {
+    for (script, expected, corrected) in [
+        ("to-do⎋ ⎋⎋1", "to-do1", false),
+        ("to-do⎋ ⎋1", "とーど1", true),
+        ("to-do⎋1", "とーど1", true),
+        ("to-do1⎋", "とーど1", true),
+        ("to-do⎋1⎋", "to-do1", false),
+        ("to-do1⎋⎋", "to-do1", false),
+    ] {
+        let engine = make_engine(
+            Some(correction_store("hyphen-digit")),
+            &Languages::legacy(true),
+        );
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_(script);
+        assert_eq!(r.text(), expected, "{script}");
+        r.session.commit(&mut r.field);
+        assert_eq!(
+            engine.pending().get("to-do").copied(),
+            corrected.then_some(Language::Japanese),
+            "{script}"
+        );
+        assert!(engine.learned().is_empty());
+    }
+}
+
+// The old format has no evidence of whether the user accepted a candidate.
+// Never silently discard learned readings; allow targeted recovery instead.
+#[test]
+fn hyphen_existing_store_preserves_choices_and_supports_per_word_recovery() {
+    let path = correction_store("existing-hyphens");
+    std::fs::write(&path, r#"{"learned":{"to-do":"japanese","mo-do":"japanese"},"once":{"go-on":"japanese"},"shapes":{}}"#).unwrap();
+    let open = || make_engine(Some(path.clone()), &Languages::legacy(true));
+    let mut r = persistent_ja_rig(open());
+    r.type_("to-do");
+    assert_eq!(r.text(), "とーど");
+    // A single explicit correction removes the old preference on confirmation.
+    r.type_("⎋⏎");
+    assert_eq!(r.text(), "to-do");
+    let engine = open();
+    assert!(!engine.learned().contains_key("to-do"));
+    assert_eq!(engine.pending().get("to-do"), Some(&Language::English));
+    let mut r = persistent_ja_rig(engine.clone());
+    r.type_("to-do");
+    assert_eq!(r.text(), "to-do");
+    let mut r = persistent_ja_rig(engine.clone());
+    r.type_("go-on");
+    assert_eq!(r.text(), "go-on");
+    r.type_("⎋ ⎋⎋⏎");
+    assert_eq!(r.text(), "go-on");
+    assert_eq!(open().pending().get("go-on"), Some(&Language::Japanese));
+    // Forgetting one entry resets both the learned and pending maps for that key only.
+    engine.forget("go-on");
+    let engine = open();
+    assert!(!engine.pending().contains_key("go-on"));
+    assert_eq!(engine.learned().get("mo-do"), Some(&Language::Japanese));
+    let mut r = persistent_ja_rig(engine);
+    r.type_("go-on⎋⏎");
+    assert_eq!(open().pending().get("go-on"), Some(&Language::Japanese));
+    assert!(!open().learned().contains_key("go-on"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn hyphen_japanese_corrections_are_learned_for_enter_and_space() {
+    for (keys, kana) in AMBIGUOUS_COMPOUNDS {
+        for via_space in [false, true] {
+            let path = correction_store(keys);
+            let engine = make_engine(Some(path.clone()), &Languages::legacy(true));
+            for round in 0..2 {
+                let mut r = persistent_ja_rig(engine.clone());
+                r.type_(keys);
+                assert_eq!(r.text(), keys);
+                assert!(r.key(Key::Escape));
+                assert_eq!(r.text(), kana);
+                if via_space {
+                    assert!(r.key(Key::Printable(' ')));
+                    assert!(r.session.conversion().is_some());
+                }
+                assert!(r.key(Key::Enter));
+                assert_eq!(r.text(), kana);
+                if round == 0 {
+                    assert_eq!(engine.pending().get(keys), Some(&Language::Japanese));
+                }
+            }
+            assert_eq!(engine.learned().get(keys), Some(&Language::Japanese));
+            let mut r = persistent_ja_rig(make_engine(Some(path), &Languages::legacy(true)));
+            r.type_(keys);
+            assert_eq!(r.text(), kana);
+        }
+    }
+}
+
+#[test]
+fn hyphen_candidate_cancel_keeps_the_original_correction_baseline() {
+    for (suffix, expected, corrected) in [
+        ("⎋⏎", "to-do", false),
+        ("⏎", "とーど", true),
+        (" ⏎", "とーど", true),
+    ] {
+        let engine = make_engine(
+            Some(correction_store("hyphen-cancel")),
+            &Languages::legacy(true),
+        );
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_("to-do⎋ ");
+        assert!(r.session.conversion().is_some());
+        assert!(engine.pending().is_empty());
+        r.type_("⎋");
+        r.type_(suffix);
+        assert_eq!(r.text(), expected);
+        assert_eq!(
+            engine.pending().get("to-do").copied(),
+            corrected.then_some(Language::Japanese)
+        );
+        assert!(engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn hyphen_full_width_digit_conversion_does_not_learn_on_cancel() {
+    let languages = Languages::from_ids(&["en", "ja"]).unwrap();
+    for (script, expected, taught) in [
+        ("to-do⎋1 ⎋⎋⏎", "to-do1", None),
+        ("to-Don⎋ ⎋⏎", "とーどん", Some("to-Don")),
+    ] {
+        let engine = make_engine(Some(correction_store("hyphen-edits")), &languages);
+        let mut r = persistent_ja_rig(engine.clone());
+        r.session.set_full_width_digits(true);
+        r.type_(script);
+        assert_eq!(r.text(), expected);
+        assert_eq!(
+            engine.pending(),
+            taught
+                .into_iter()
+                .map(|keys| (keys.to_owned(), Language::Japanese))
+                .collect()
+        );
+    }
+}
+
+#[test]
+fn hyphen_conversion_restores_exact_keys_for_final_n() {
+    for suffix in ["⏎", " ⏎", "a", "⎋⏎", "1", "⎋1"] {
+        let engine = make_engine(Some(correction_store("final-n")), &Languages::legacy(true));
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_("go-on⎋ ⎋");
+        assert_eq!(r.text(), "ごーおん");
+        r.type_(suffix);
+        match suffix {
+            "a" => {
+                assert_eq!(r.text(), "ごーおんあ");
+                assert_eq!(r.session.keys(), "go-ona");
+                r.type_(" ⎋⎋⏎");
+                assert_eq!(r.text(), "go-ona");
+                assert!(!engine.pending().contains_key("go-on'a"));
+            }
+            "1" => {
+                r.session.commit(&mut r.field);
+                assert_eq!(r.text(), "ごーおん1");
+                assert_eq!(engine.pending().get("go-on"), Some(&Language::Japanese));
+            }
+            "⎋⏎" | "⎋1" => {
+                r.session.commit(&mut r.field);
+                assert_eq!(r.text(), if suffix == "⎋1" { "go-on1" } else { "go-on" });
+                assert!(engine.pending().is_empty());
+            }
+            _ => {
+                assert_eq!(r.text(), "ごーおん");
+                assert_eq!(engine.pending().get("go-on"), Some(&Language::Japanese));
+            }
+        }
+    }
+}
+
+#[test]
+fn hyphen_n_boundaries_survive_edits_and_repeated_cancellation() {
+    for (script, raw, kana) in [
+        ("go-on⎋an ⎋a", "go-onana", "ごーおなんあ"),
+        ("to-do⎋n ⎋a", "to-dona", "とーどんあ"),
+        ("go-on⎋ ⎋n ⎋a", "go-onna", "ごーおんんあ"),
+    ] {
+        let mut r = persistent_ja_rig(make_engine(
+            None,
+            &Languages::from_ids(&["en", "ja"]).unwrap(),
+        ));
+        r.type_(script);
+        assert_eq!(r.text(), kana, "{script}");
+        assert_eq!(r.session.keys(), raw, "{script}");
+        r.type_("⎋⏎");
+        assert_eq!(r.text(), raw, "{script}");
+    }
+}
+
+#[test]
+fn hyphen_mixed_readings_can_still_split() {
+    for (keys, expected) in [
+        ("to-docachedekensaku", "とーどcacheでけんさく"),
+        ("to-dodp", "to-do에"),
+        ("to-dofmf", "to-do를"),
+        ("me-rudp", "めーる에"),
+        ("Wi-Fieh", "Wi-Fi도"),
+    ] {
+        let mut r = JaRig::new(keys);
+        r.type_(keys);
+        assert_eq!(r.text(), expected, "{keys}");
+        r.key(Key::Enter);
+        assert_eq!(r.text(), expected, "{keys}");
+    }
+}
+
+#[test]
+fn hyphen_respects_context_and_app_shortcuts() {
+    let mut r = JaRig::new("ja-hyphen-context");
+    r.type_("kyouha⏎to-do");
+    assert_eq!(r.text(), "きょうはとーど");
+    let mut r = JaRig::live("ja-hyphen-live");
+    r.type_("hello to-do");
+    assert_eq!(r.text(), "hello to-do");
+    assert!(r.key(Key::Escape));
+    assert_eq!(r.text(), "hello とーど");
+    let mut r = JaRig::with_policies("ja-hyphen-strict", terminal_policies(), "test.terminal");
+    r.type_("mo-do");
+    assert_eq!(r.text(), "mo-do");
+    assert!(r.key(Key::Cycle));
+    assert_eq!(r.text(), "もーど");
+    assert!(r.key(Key::Cycle));
+    assert!(!r.key(Key::Escape));
+    assert_eq!(r.text(), "mo-do");
 }
 
 #[test]
