@@ -3108,6 +3108,14 @@ struct ControllerTests {
     private static func testLocalFinalStringExternalMark() {
         // Second local observation: string and all three follow-up getters.
         for read in 23...26 { checkExternalMark(at: read) }
+        for read in 25...26 {
+            let (client, controller) = localFixture()
+            let inserts = client.insertTextCallCount
+            onRead(client, number: read) { client.setDocumentAccessSupported(false) }
+            precondition(explicitCycle(client, controller))
+            precondition(client.insertTextCallCount == inserts && client.documentText == "한글 ",
+                         "access revoked during metadata reads must prevent replacement")
+        }
     }
 
     private static func checkExternalMark(at read: Int) {
@@ -3519,6 +3527,16 @@ struct ControllerTests {
     }
 
     private static func testAXBindingRefusals() {
+        do {
+            let (client, controller) = localFixture()
+            onRead(client, number: 7) {
+                client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
+                                     replacementRange: NSRange(location: 0, length: 2))
+            }
+            precondition(!press("d", keyCode: 0, controller: controller, client: client),
+                         "native boundary must not overwrite external composition")
+            precondition(client.documentText == "한글 " && client.nativeMarkedRange == NSRange(location: 0, length: 2))
+        }
         do {
             let (client, controller, reader) = axFixture()
             reader.readCallback = {

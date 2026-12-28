@@ -472,14 +472,11 @@ class TacitController: IMKInputController {
         if boundaryPending {
             // No ordinary key has been dispatched yet. A superseded receipt
             // must not consume it or authorize a write over a foreign mark.
-            let binding = capturedField != nil
             guard acknowledgeCapture(input, boundary: true, token: token), current(token) else { return false }
-            if binding {
-                let revision = dispatchRevision
-                let mark = input.markedRange()
-                guard current(token), dispatchRevision == revision else { return false }
-                guard RecentRange.isAbsentMark(mark) else { invalidateHistory(); return false }
-            }
+            let revision = dispatchRevision
+            let mark = input.markedRange()
+            guard current(token), dispatchRevision == revision else { return false }
+            guard RecentRange.isAbsentMark(mark) else { invalidateHistory(); return false }
         }
         guard current(token) else { return false }
         var scalar: UInt32 = 0
@@ -1502,6 +1499,16 @@ class TacitController: IMKInputController {
         guard uninterrupted() else { return .failed }
         guard let before = first, let second = second, before.matches(second), before.selected == selection else {
             invalidateHistory(); return .failed
+        }
+        if case .native = localReadSource {
+            // IMK exposes no atomic snapshot. Recheck access after both observations
+            // and reject a mark introduced by the access query itself.
+            let access = hasAccess(input, token)
+            guard uninterrupted() else { return .failed }
+            guard access == true else { invalidateHistory(); return .failed }
+            let mark = input.markedRange()
+            guard uninterrupted() else { return .failed }
+            guard RecentRange.isAbsentMark(mark) else { invalidateHistory(); return .failed }
         }
         let proposal = recent(["type": "local_prepare", "observation": before.json])
         guard uninterrupted() else { return .failed }
