@@ -1346,6 +1346,8 @@ fn hyphen_cycle_and_return_to_original_do_not_teach() {
 #[test]
 fn hyphen_digit_boundary_uses_the_same_correction_origin_on_both_sides() {
     for (script, expected, corrected) in [
+        ("to-do⎋ ⎋⎋1", "to-do1", false),
+        ("to-do⎋ ⎋1", "とーど1", true),
         ("to-do⎋1", "とーど1", true),
         ("to-do1⎋", "とーど1", true),
         ("to-do⎋1⎋", "to-do1", false),
@@ -1422,6 +1424,19 @@ fn hyphen_candidate_cancel_keeps_the_original_correction_baseline() {
         );
         assert!(engine.learned().is_empty());
     }
+}
+
+#[test]
+fn hyphen_conversion_restores_exact_keys_for_final_n() {
+    let mut r = JaRig::new("ja-hyphen-final-n");
+    r.type_("go-on⎋ ⎋");
+    assert_eq!(r.session.keys(), "go-on");
+    r.type_("⏎");
+    assert_eq!(r.text(), "ごーおん");
+    assert_eq!(
+        r.session.engine().pending().get("go-on"),
+        Some(&Language::Japanese)
+    );
 }
 
 #[test]

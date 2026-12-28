@@ -293,6 +293,7 @@ impl InputSession {
 
     pub(super) fn record_conversion(&mut self, conversion: &Conversion) {
         if conversion.from_english {
+            self.previous_language = Some(Language::Japanese);
             self.record(&conversion.keys, Language::Japanese, Language::English);
         }
     }
@@ -341,7 +342,10 @@ impl InputSession {
         });
         self.word.release();
         self.word.syllable_start = None;
-        self.previous_language = Some(Language::Japanese);
+        // A cancelled compound conversion must not leave Japanese sentence context.
+        if !from_english {
+            self.previous_language = Some(Language::Japanese);
+        }
         let display = self
             .ja
             .conversion
@@ -390,7 +394,10 @@ impl InputSession {
         self.word.keys_mut().clear();
         self.word.release();
         self.word.syllable_start = None;
-        self.previous_language = Some(Language::Japanese);
+        // A cancelled compound conversion must not leave Japanese sentence context.
+        if !from_english {
+            self.previous_language = Some(Language::Japanese);
+        }
         let display = self
             .ja
             .conversion
@@ -532,7 +539,9 @@ impl InputSession {
                 // letting it wait for a vowel again.
                 let mut keys = conversion.keys.clone();
                 self.word.syllable_start = None;
-                if keys.ends_with('n') && !keys.ends_with("nn") {
+                // For a deferred correction restore the exact editable keys: the
+                // synthetic apostrophe must never become part of the learned spelling.
+                if !conversion.from_english && keys.ends_with('n') && !keys.ends_with("nn") {
                     keys.push('\'');
                     self.ja.added_n_marker = true;
                 }
