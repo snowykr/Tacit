@@ -61,14 +61,29 @@ void ts_discard(TacitHandle *h);
    S describes the actual bounded read origin/text, at most 4098 UTF-16 units. Its selected
    and marked ranges must be covered by the read. Do not report requested origins as actual.
    Observation O = {"range":R,"text":string,"selected":R,"marked":R|null}.
-   O is exact actualRange word/word+boundary readback; no document-length query is required.
+   O is exact actualRange readback of the requested local window (word, delimiter or
+   bounded context); no document-length query is required.
 
    Requests (the listed fields are exact):
      {"type":"enable","enabled":bool}
+     {"type":"cycle_status"}
      {"type":"capture"}
      {"type":"capture_ack","id":string,"stage":"word"|"boundary","observation":O|null}
+     {"type":"capture_marker_read","id":string}
+     {"type":"capture_retire_marker","id":string,"observation":O}
+     {"type":"capture_committed","id":string,"moved_left":bool,"observation":O}
+     {"type":"local_read","selected":R}
+     {"type":"local_prepare","observation":O}
+     {"type":"local_ack","id":string,"observation":O|null}
      {"type":"prepare","action":"open"|"cycle"|"confirm"|"cancel","snapshot":S}
      {"type":"ack","id":string,"snapshot":S|null}
+     {"type":"delimiter_read","selected":R}
+     {"type":"delimiter_prepare","observation":O,"right":O|null}
+     {"type":"delimiter_ack","id":string,"observation":O|null}
+     {"type":"delimiter_cancel"}
+     {"type":"idle_commit"}
+     {"type":"delete_prepare","snapshot":S}
+     {"type":"delete_ack","id":string,"snapshot":S|null}
      {"type":"invalidate"}
    Enable only for conforming document-access clients with authoritative coordinates. Retained
    provenance is transient: at most 20 occurrences, 256 ASCII letter inputs per word, 1024
@@ -80,7 +95,8 @@ void ts_discard(TacitHandle *h);
    macOS Shift+Esc settles composition and passes through to the host, without cycling or
    cancelling reconversion. Windows/Linux retain Shift+Esc cycling.
    Active cycle cycles. Open advances to the next distinct EN/KO
-   rendering of a recent owned word strictly containing the collapsed caret. No escape flag.
+   rendering of a recent owned word when the collapsed caret satisfies
+   word_start < caret <= word_end (end included, start excluded). No escape flag.
 
    Replies (the listed fields are exact):
      {"status":"disabled"} | {"status":"none"} | {"status":"accepted"}
@@ -88,6 +104,7 @@ void ts_discard(TacitHandle *h);
        "boundary":string,"stage":"word"|"boundary"}
      {"status":"edit","id":string,"action":"mark"|"insert","range":R,
        "text":string,"caret":int64}
+     {"status":"local_target","range":R} | {"status":"delete_ready","id":string}
      {"status":"rejected","reason":string} | {"status":"error","reason":string}
    Capture id is a receipt, distinct from stable occurrence. A normal commit first requires
    exact word acknowledgement after native insertion and no mark. A passed-through delimiter
@@ -97,8 +114,9 @@ void ts_discard(TacitHandle *h);
    failed native access/application, not success. After rejected validation invalidate rather
    than attempting compensating edits or reconstructing ownership from text equality.
 
-   Apply edit synchronously using EXACT document-relative ranged mark/insert, then ack its id
-   with actual postflight snapshot. Mark uses string-relative end selection (UTF-16 length,0).
+   For prepare, apply edit synchronously using EXACT document-relative ranged mark/insert,
+   then ack its id with the actual postflight snapshot. For local_prepare, use ranged insert
+   and local_ack with the observed local window instead. Mark uses string-relative end selection (UTF-16 length,0).
    Never translate historical edits to ordinary M/I/B or reinsert delimiters/suffixes. Confirm
    keeps the shown word, cancel restores the pre-open word; both remove the mark and end at
    the resulting word end before the retained delimiter. Verify exact text, mark, caret,
