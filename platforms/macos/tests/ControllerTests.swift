@@ -166,6 +166,7 @@ struct ControllerTests {
             ("local_delayed_receipt_repeat", testLocalDelayedReceiptAndRepeat),
             ("local_foreign_then_old_receipt", testLocalForeignThenOldReceipt),
             ("local_receipt_ordinary_input", testLocalReceiptOrdinaryInput),
+            ("local_final_string_external_mark", testLocalFinalStringExternalMark),
             ("local_delimiter_continuation", testLocalDelimiterContinuation),
             ("leading_marker_retirement", testLeadingMarkerRetirement),
             ("local_delimiter_stale_snapshot", testLocalDelimiterStaleSnapshot),
@@ -173,6 +174,8 @@ struct ControllerTests {
             ("ax_navigation_stale_native", testAXNavigationStaleNative),
             ("ax_bound_held_cycle", testAXBoundHeldCycle),
             ("ax_delimiter_variants", testAXDelimiterVariants),
+            ("ax_comma_ordinary_continuation", testAXCommaContinuesOrdinary),
+            ("escape_to_app_ax_consecutive", testEscapeToAppAXConsecutiveEsc),
             ("ax_bound_refusals", testAXBoundRefusals),
             ("ax_binding_refusals", testAXBindingRefusals),
             ("ax_ack_learning", testAXAckLearning),
@@ -2859,7 +2862,9 @@ struct ControllerTests {
 
     private static func localFixture(keys: String = "gksrmf", prefix: String = "", suffix: String = "",
                                      delayed: Bool = false,
+                                     delimiter: String = " ",
                                      configure: ((RecordingClient, TestTacitController) -> Void)? = nil) -> (RecordingClient, TestTacitController) {
+        precondition(delimiter == " " || delimiter == ",")
         if FileManager.default.fileExists(atPath: localLexicon.path) { try! FileManager.default.removeItem(at: localLexicon) }
         let client = RecordingClient(text: prefix + suffix)
         client.setConformingRangeReadEchoes(true)
@@ -2872,8 +2877,9 @@ struct ControllerTests {
         for key in keys { precondition(press(String(key), keyCode: 0, controller: controller, client: client)) }
         // The native word insertion has issued, but the immediate receipt is partial.
         client.setPartialDocumentReads(delayed)
-        precondition(!press(" ", keyCode: 49, controller: controller, client: client))
-        client.typeText(" ")
+        let delimiterKeyCode: UInt16 = delimiter == "," ? 43 : 49
+        precondition(!press(delimiter, keyCode: delimiterKeyCode, controller: controller, client: client))
+        client.typeText(delimiter)
         client.setPartialDocumentReads(false)
         return (client, controller)
     }
@@ -3084,8 +3090,44 @@ struct ControllerTests {
             controller.drainReconversionTimers()
             precondition(client.documentText == text && client.insertTextCallCount == inserts)
             precondition(localLearning() == nil)
-            if synchronous { precondition(client.documentText == "gksrmfx ") }
+            if synchronous {
+                precondition(client.documentText == "gksrmfx ")
+                let marks = client.setMarkedTextCallCount
+                precondition(press("d", keyCode: 0, controller: controller, client: client),
+                             "ordinary input after synchronous native reentry must be consumed")
+                precondition(client.setMarkedTextCallCount == marks + 1,
+                             "ordinary input after synchronous native reentry must reach composition")
+                expectRange(client.nativeMarkedRange, NSRange(location: 7, length: 1),
+                            "ordinary input after synchronous native reentry must be reflected in the native mark")
+                precondition(client.documentText != "gksrmfx " && client.documentText.hasPrefix("gksrmfx"),
+                             "ordinary input after synchronous native reentry must be reflected in the document")
+            }
         }
+    }
+
+    private static func testLocalFinalStringExternalMark() {
+        let (client, controller) = localFixture()
+        precondition(client.documentText == "한글 " && client.nativeSelection == NSRange(location: 3, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        var injected = false
+        onRead(client, number: 20) {
+            injected = true
+            client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
+                                 replacementRange: NSRange(location: 0, length: 2))
+        }
+        _ = explicitCycle(client, controller)
+        precondition(injected, "fixture must reach the final string lookup of the second local observation")
+        precondition(client.documentText == "한글 ",
+                     "an external composition created during the final read must not be replaced")
+        expectRange(client.nativeMarkedRange, NSRange(location: 0, length: 2),
+                    "external native composition must remain active")
+        expectRange(client.nativeSelection, NSRange(location: 2, length: 0),
+                    "external composition caret must remain unchanged")
+        precondition(client.insertTextCallCount == inserts,
+                     "a composition changed during the final string read must refuse before insertText")
+        precondition(client.setMarkedTextCallCount == marks + 1,
+                     "only the fixture's external mark may be written")
+        precondition(localLearning() == nil, "a refused external composition must not learn")
     }
 
     private static func testLeadingMarkerRetirement() {
@@ -3292,9 +3334,11 @@ struct ControllerTests {
     }
 
     private static func axFixture(keys: String = "gksrmf", prefix: String = "", suffix: String = "",
-                                  delayed: Bool = false) -> (RecordingClient, TestTacitController, RecordingCommittedTextReader) {
+                                  delayed: Bool = false,
+                                  delimiter: String = " ") -> (RecordingClient, TestTacitController, RecordingCommittedTextReader) {
         var reader: RecordingCommittedTextReader!
-        let (client, controller) = localFixture(keys: keys, prefix: prefix, suffix: suffix, delayed: delayed) { client, controller in
+        let (client, controller) = localFixture(keys: keys, prefix: prefix, suffix: suffix, delayed: delayed,
+                                                delimiter: delimiter) { client, controller in
             reader = RecordingCommittedTextReader(client)
             controller.committedTextReader = reader
         }
@@ -3374,6 +3418,44 @@ struct ControllerTests {
                 precondition(client.documentText == actualPrefix + "gksrmf" + suffix && localLearning() == learned)
             }
         }
+    }
+
+    private static func testAXCommaContinuesOrdinary() {
+        let (client, controller, _) = axFixture(delimiter: ",")
+        precondition(client.documentText == "한글," && client.nativeSelection == NSRange(location: 3, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        precondition(press("d", keyCode: 0, controller: controller, client: client),
+                     "ordinary input after an unsupported AX delimiter must still be consumed")
+        precondition(client.setMarkedTextCallCount == marks + 1,
+                     "the letter after the comma must compose through the ordinary path")
+        precondition(client.documentText != "한글," && client.documentText.hasPrefix("한글,"),
+                     "composition after the comma must extend the committed delimiter")
+        expectRange(client.nativeMarkedRange, NSRange(location: 3, length: 1),
+                    "the letter after the comma must be marked after the delimiter")
+        precondition(client.insertTextCallCount == inserts,
+                     "starting composition after the comma must not overwrite committed text")
+    }
+
+    private static func testEscapeToAppAXConsecutiveEsc() {
+        let data = ProcessInfo.processInfo.environment["TACIT_HOME"]!
+        let policy = URL(fileURLWithPath: data).appendingPathComponent("apps.json")
+        precondition(!FileManager.default.fileExists(atPath: policy.path))
+        try! Data("{\"client\":{\"escapeToApp\":true}}".utf8).write(to: policy)
+        defer { try! FileManager.default.removeItem(at: policy) }
+        let (client, controller, _) = axFixture()
+        precondition(client.documentText == "한글 " && client.nativeSelection == NSRange(location: 3, length: 0))
+        let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
+        let learning = localLearning()
+        precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client),
+                     "escapeToApp must pass the first Esc even with an AX binding")
+        precondition(!press("\u{1b}", keyCode: 53, controller: controller, client: client),
+                     "escapeToApp must keep passing following Esc after the first refusal")
+        precondition(client.documentText == "한글 " && client.nativeSelection == NSRange(location: 3, length: 0),
+                     "app-owned Esc must not edit text or move the caret")
+        precondition(RecentRange.isAbsentMark(client.nativeMarkedRange), "app-owned Esc must not create a mark")
+        precondition(client.setMarkedTextCallCount == marks && client.insertTextCallCount == inserts,
+                     "app-owned Esc must not write or reopen composition")
+        precondition(localLearning() == learning, "app-owned Esc must not learn")
     }
 
     private static func testAXBoundRefusals() {

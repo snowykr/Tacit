@@ -487,7 +487,8 @@ class TacitController: IMKInputController {
                 guard historical("confirm", input) == .applied else { return true }
             }
         } else if composition.markedText == nil && kind == .escape {
-            if capturedField != nil || committedAuthorityRetired { invalidateHistory(); return true }
+            // Refusing stale native context does not give us ownership of Esc.
+            if capturedField != nil || committedAuthorityRetired { invalidateHistory(); return false }
             // Core alone owns escape_to_app policy.
             switch historical("open", input) {
             case .applied, .failed: return true
@@ -901,14 +902,19 @@ class TacitController: IMKInputController {
         delayedCapture = nil
         delayedCaptureMovedLeft = false
         queuedExplicitCycle = false
+        // Cancel the native operation before dropping its receipt. Its caller may
+        // return on a revision mismatch without touching a newer operation.
+        if deleteReading || localEdit != nil {
+            applying = false
+            deleteReading = false
+            deferredCommit = false
+        }
         localEdit = nil
         pendingDelete = nil
         pendingDelimiter = nil
         ownedSegment = false
         capturedField = nil
         localReadSource = .native
-        // Invalidated reads no longer own the applying flags either.
-        if deleteReading { applying = false; deleteReading = false; deferredCommit = false }
         _ = recent(["type": "invalidate"])
     }
 
@@ -1178,7 +1184,8 @@ class TacitController: IMKInputController {
                                                delimiter: delimiter, dispatchRevision: revision,
                                                historyRevision: history, source: localReadSource, captureAccepted: false)
         } else if boundary, capturedField != nil {
-            return bindCommittedField(input, token, acceptPending: false)
+            // A rejected optional binding retires correction authority, not the key.
+            return bindingOutcome(input, token, acceptPending: false) != .interrupted
         }
         return true
     }
@@ -1192,9 +1199,20 @@ class TacitController: IMKInputController {
     /// Missing/foreign agreement retires authority; it never falls back to native reads.
     private func bindCommittedField(_ input: IMKTextInput, _ token: Session,
                                     acceptPending: Bool = true, retainPendingForLeft: Bool = false) -> Bool {
-        guard let field = capturedField else { return true }
+        bindingOutcome(input, token, acceptPending: acceptPending, retainPendingForLeft: retainPendingForLeft) == .ready
+    }
+
+    private enum BindingOutcome { case ready, refused, interrupted }
+
+    private func bindingOutcome(_ input: IMKTextInput, _ token: Session,
+                                acceptPending: Bool, retainPendingForLeft: Bool = false) -> BindingOutcome {
+        guard let field = capturedField else { return .ready }
         let dispatch = dispatchRevision, history = historyRevision
-        func invalidateHistory() { self.invalidateHistory(field, dispatch: dispatch, history: history) }
+        func refuse() -> BindingOutcome {
+            guard uninterrupted() else { return .interrupted }
+            self.invalidateHistory(field, dispatch: dispatch, history: history)
+            return .refused
+        }
         func uninterrupted() -> Bool {
             current(token) && dispatchRevision == dispatch && historyRevision == history
         }
@@ -1208,31 +1226,30 @@ class TacitController: IMKInputController {
               field.history == history, let occurrence = field.occurrence,
               let wordRange = field.wordRange, let word = field.word, field.delimiter == " ",
               wordRange.length == word.utf16.count else {
-            if uninterrupted() { invalidateHistory() }
-            return false
+            return refuse()
         }
         let range = NSRange(location: wordRange.location, length: wordRange.length + 1)
         let caret = NSMaxRange(range)
         var invalid = false
         let nativeA = localObservation(input, token, range: range, allowedCarets: [caret],
                                        onInvalid: { invalid = true })
-        guard uninterrupted() else { return false }
+        guard uninterrupted() else { return .interrupted }
         let nativeB = localObservation(input, token, range: range, allowedCarets: [caret],
                                        onInvalid: { invalid = true })
-        guard uninterrupted() else { return false }
+        guard uninterrupted() else { return .interrupted }
         let tentative = BoundCommittedField(session: token, history: history, reader: field.reader,
                                             occurrence: occurrence, wordRange: wordRange, right: nil)
         let source = LocalReadSource.ax(tentative)
         let a = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
                                  onInvalid: { invalid = true })
-        guard uninterrupted() else { return false }
+        guard uninterrupted() else { return .interrupted }
         let b = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
                                  onInvalid: { invalid = true })
-        guard uninterrupted() else { return false }
+        guard uninterrupted() else { return .interrupted }
         guard !invalid, let nativeA = nativeA, let nativeB = nativeB, nativeA.matches(nativeB),
               nativeA.text.utf16.elementsEqual((word + " ").utf16),
               let a = a, let b = b, a.matches(b), a.matches(nativeA) else {
-            invalidateHistory(); return false
+            return refuse()
         }
         // Probe optional suffix only before publishing the binding. Failure is UNKNOWN,
         // not EOF; mandatory baseline/focus/caret reads must still succeed afterwards.
@@ -1243,10 +1260,10 @@ class TacitController: IMKInputController {
             let wider = NSRange(location: range.location, length: range.length + extra)
             let x = localObservation(input, token, range: wider, source: source, allowedCarets: [caret],
                                      required: false, onInvalid: { invalid = true })
-            guard uninterrupted() else { return false }
+            guard uninterrupted() else { return .interrupted }
             let y = localObservation(input, token, range: wider, source: source, allowedCarets: [caret],
                                      required: false, onInvalid: { invalid = true })
-            guard uninterrupted() else { return false }
+            guard uninterrupted() else { return .interrupted }
             for observed in [x, y].compactMap({ $0 }) {
                 if !observed.text.utf16.prefix(range.length).elementsEqual(a.text.utf16) { invalid = true }
             }
@@ -1259,21 +1276,21 @@ class TacitController: IMKInputController {
         }
         let baseline = localObservation(input, token, range: range, source: source, allowedCarets: [caret],
                                         onInvalid: { invalid = true })
-        guard uninterrupted() else { return false }
+        guard uninterrupted() else { return .interrupted }
         guard !invalid, (!unrepresentable || right != nil), let baseline = baseline, baseline.matches(a) else {
-            invalidateHistory(); return false
+            return refuse()
         }
         let pendingToAccept = acceptPending ? (delayedCapture ?? pendingWordProof) : nil
         if let pending = pendingToAccept {
             guard pending.session.owner == token.owner, pending.session.generation == token.generation,
                   pending.historyRevision == history, pending.dispatchRevision == dispatch,
                   pending.range == wordRange, pending.word.utf16.elementsEqual(word.utf16) else {
-                invalidateHistory(); return false
+                return refuse()
             }
             let ack = recent(["type": "capture_committed", "id": pending.id,
                               "moved_left": false, "observation": nativeA.json])
-            guard uninterrupted() else { return false }
-            guard ack?.status == "accepted" else { invalidateHistory(); return false }
+            guard uninterrupted() else { return .interrupted }
+            guard ack?.status == "accepted" else { return refuse() }
             delayedCapture = nil
             delayedCaptureMovedLeft = false
             boundaryPending = false
@@ -1289,7 +1306,7 @@ class TacitController: IMKInputController {
                                              dispatchRevision: dispatch, historyRevision: history,
                                              source: localReadSource, captureAccepted: true)
         }
-        return true
+        return .ready
     }
 
     private func sourceSelection(_ input: IMKTextInput, _ token: Session,
@@ -1332,35 +1349,34 @@ class TacitController: IMKInputController {
             }
         }
         guard uninterrupted() else { return nil }
-        if case .ax(let bound) = source {
-            let after = sourceSelection(input, token, source: source)
+        let after = sourceSelection(input, token, source: source)
+        guard uninterrupted() else { return nil }
+        guard after == selected else { onInvalid?(); return nil }
+        let afterMark = input.markedRange()
+        guard uninterrupted() else { return nil }
+        guard RecentRange.isAbsentMark(afterMark) else { onInvalid?(); return nil }
+        let afterAccess = hasAccess(input, token)
+        guard uninterrupted() else { return nil }
+        guard afterAccess == true else { onInvalid?(); return nil }
+        guard case .ax(let bound) = source else { return observation }
+        // Native getters can reenter and change AX focus or text without changing
+        // our dispatch revision. No native callback follows this final AX check.
+        let finalSelection = sourceSelection(input, token, source: source)
+        guard uninterrupted() else { return nil }
+        guard finalSelection == selected else { onInvalid?(); return nil }
+        if let observation = observation {
+            let final = LocalObservation.read(range: range, selected: selected, marked: afterMark) { range, actual in
+                guard let text = bound.reader.string(in: range), uninterrupted() else { return nil }
+                actual = range
+                return text
+            }
             guard uninterrupted() else { return nil }
-            guard after == selected else { onInvalid?(); return nil }
-            let afterMark = input.markedRange()
+            let finalAfter = sourceSelection(input, token, source: source)
             guard uninterrupted() else { return nil }
-            guard RecentRange.isAbsentMark(afterMark) else { onInvalid?(); return nil }
-            let afterAccess = hasAccess(input, token)
-            guard uninterrupted() else { return nil }
-            guard afterAccess == true else { onInvalid?(); return nil }
-            // Native getters can reenter and change AX focus or text without changing
-            // our dispatch revision. No native callback follows this final AX check.
-            let finalSelection = sourceSelection(input, token, source: source)
-            guard uninterrupted() else { return nil }
-            guard finalSelection == selected else { onInvalid?(); return nil }
-            if let observation = observation {
-                let final = LocalObservation.read(range: range, selected: selected, marked: afterMark) { range, actual in
-                    guard let text = bound.reader.string(in: range), uninterrupted() else { return nil }
-                    actual = range
-                    return text
-                }
-                guard uninterrupted() else { return nil }
-                let finalAfter = sourceSelection(input, token, source: source)
-                guard uninterrupted() else { return nil }
-                guard finalAfter == selected, let final = final, final.matches(observation) else {
-                    onInvalid?(); return nil
-                }
-            } else if required { onInvalid?() }
-        }
+            guard finalAfter == selected, let final = final, final.matches(observation) else {
+                onInvalid?(); return nil
+            }
+        } else if required { onInvalid?() }
         return observation
     }
 
