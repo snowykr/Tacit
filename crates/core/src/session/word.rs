@@ -55,7 +55,10 @@ impl WordState {
     pub fn marked_keys<'a>(keys: &'a str, boundaries: &[usize]) -> std::borrow::Cow<'a, str> {
         let mut marked = std::borrow::Cow::Borrowed(keys);
         for &end in boundaries.iter().rev() {
-            if keys.get(..end).is_some_and(|prefix| prefix.ends_with('n')) {
+            if keys
+                .get(..end)
+                .is_some_and(|prefix| prefix.ends_with(['n', 'N']))
+            {
                 marked.to_mut().insert(end, '\'');
             }
         }

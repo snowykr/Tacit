@@ -1461,6 +1461,25 @@ fn hyphen_conversion_restores_exact_keys_for_final_n() {
 }
 
 #[test]
+fn hyphen_n_boundaries_survive_edits_and_repeated_cancellation() {
+    for (script, raw, kana) in [
+        ("go-on⎋an ⎋a", "go-onana", "ごーおなんあ"),
+        ("to-do⎋n ⎋a", "to-dona", "とーどんあ"),
+        ("go-on⎋ ⎋n ⎋a", "go-onna", "ごーおんんあ"),
+    ] {
+        let mut r = persistent_ja_rig(make_engine(
+            None,
+            &Languages::from_ids(&["en", "ja"]).unwrap(),
+        ));
+        r.type_(script);
+        assert_eq!(r.text(), kana, "{script}");
+        assert_eq!(r.session.keys(), raw, "{script}");
+        r.type_("⎋⏎");
+        assert_eq!(r.text(), raw, "{script}");
+    }
+}
+
+#[test]
 fn hyphen_mixed_readings_can_still_split() {
     for (keys, expected) in [
         ("to-docachedekensaku", "とーどcacheでけんさく"),

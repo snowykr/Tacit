@@ -537,14 +537,18 @@ impl InputSession {
                 }
                 // A final "n" was shown as ん; keep it ("henkan" → "henkan'") instead of
                 // letting it wait for a vowel again.
-                let mut keys = conversion.keys.clone();
+                let compound = conversion.keys.contains('-') || !conversion.n_boundaries.is_empty();
+                let pending_n = if compound {
+                    RomajiComposer::compose(&spelling, true).pending == "n"
+                } else {
+                    spelling.ends_with('n') && !spelling.ends_with("nn")
+                };
+                let mut keys = conversion.keys;
                 self.word.syllable_start = None;
                 self.word.n_boundaries = conversion.n_boundaries;
-                if keys.ends_with('n') && !keys.ends_with("nn") {
-                    if conversion.from_english || !self.word.n_boundaries.is_empty() {
-                        if self.word.n_boundaries.last() != Some(&keys.len()) {
-                            self.word.n_boundaries.push(keys.len());
-                        }
+                if pending_n {
+                    if compound {
+                        self.word.n_boundaries.push(keys.len());
                     } else {
                         keys.push('\'');
                         self.ja.added_n_marker = true;
