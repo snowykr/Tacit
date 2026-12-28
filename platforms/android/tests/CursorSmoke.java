@@ -1,6 +1,7 @@
 package io.github.iamallyouneed.tacit;
 
 import android.content.Context;
+import android.os.Build;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.Selection;
@@ -9,6 +10,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.SurroundingText;
 
 /** Runs the service against Android's real composing-span and selection behavior. */
 public final class CursorSmoke {
@@ -34,6 +36,26 @@ public final class CursorSmoke {
         }
     }
 
+    private static String repeat(String unit, int count) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < count; i++) out.append(unit);
+        return out.toString();
+    }
+
+    private static Service open(long handle, InputConnection connection) throws Exception {
+        Service service = new Service();
+        service.connection = connection;
+        set(service, "ime", handle);
+        set(service, "active", true);
+        return service;
+    }
+
+    private static BaseInputConnection editable(Context context, Editable text) {
+        return new BaseInputConnection(new View(context), true) {
+            @Override public Editable getEditable() { return text; }
+        };
+    }
+
     private static void check(Context context, String dir, String prefix, String keys,
             int start, int end, boolean editorFinished) throws Exception {
         long handle = Native.nativeCreate(dir);
@@ -42,13 +64,8 @@ public final class CursorSmoke {
             Native.nativeActivate(handle, "cursor-smoke");
             Editable text = new SpannableStringBuilder(prefix);
             Selection.setSelection(text, text.length());
-            Service service = new Service();
-            BaseInputConnection connection = new BaseInputConnection(new View(context), true) {
-                @Override public Editable getEditable() { return text; }
-            };
-            service.connection = connection;
-            set(service, "ime", handle);
-            set(service, "active", true);
+            BaseInputConnection connection = editable(context, text);
+            Service service = open(handle, connection);
             type(service, keys);
             int old = text.length();
             String original = text.toString();
@@ -75,6 +92,100 @@ public final class CursorSmoke {
         }
     }
 
+    private static void checkWindowEnd(Context context, String dir) throws Exception {
+        long handle = Native.nativeCreate(dir);
+        if (handle == 0) throw new AssertionError("nativeCreate returned null");
+        try {
+            Native.nativeActivate(handle, "cursor-smoke");
+            String prefix = repeat("가", 58);
+            Editable text = new SpannableStringBuilder(prefix);
+            Selection.setSelection(text, text.length());
+            Service service = open(handle, editable(context, text));
+            type(service, "hello ");
+            if (text.length() != 64) throw new AssertionError("window length: " + text.length());
+            KeyEvent shiftEscape = new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_ESCAPE, 0, KeyEvent.META_SHIFT_ON);
+            service.onKeyDown(KeyEvent.KEYCODE_ESCAPE, shiftEscape);
+            String expected = prefix + "ㅗ디ㅣㅐ ";
+            if (!text.toString().equals(expected)) {
+                throw new AssertionError("shift+esc at 64: expected " + expected + ", got " + text);
+            }
+        } finally {
+            Native.nativeDestroy(handle);
+        }
+    }
+
+    private static void checkLimited(Context context, String dir) throws Exception {
+        long handle = Native.nativeCreate(dir);
+        if (handle == 0) throw new AssertionError("nativeCreate returned null");
+        try {
+            Native.nativeActivate(handle, "cursor-smoke");
+            String prefix = repeat("메모 ", 11);
+            Editable text = new SpannableStringBuilder(prefix);
+            Selection.setSelection(text, text.length());
+            Service service = open(handle, Limited.create(context, text, 32));
+            type(service, "dk");
+            if (!text.toString().equals(prefix + "아")) {
+                throw new AssertionError("limited d,k: " + text);
+            }
+            int composingStart = BaseInputConnection.getComposingSpanStart(text);
+            int composingEnd = BaseInputConnection.getComposingSpanEnd(text);
+            if (composingStart < 0 || composingEnd <= composingStart) {
+                throw new AssertionError("limited d,k lost the composition span");
+            }
+            type(service, " ");
+            if (!text.toString().equals(prefix + "아 ")) {
+                throw new AssertionError("limited commit: " + text);
+            }
+        } finally {
+            Native.nativeDestroy(handle);
+        }
+    }
+
+    private static void checkLongComposition(Context context, String dir) throws Exception {
+        long handle = Native.nativeCreate(dir);
+        if (handle == 0) throw new AssertionError("nativeCreate returned null");
+        try {
+            Native.nativeActivate(handle, "cursor-smoke");
+            String word = repeat("hello", 13);
+            if (word.length() != 65) throw new AssertionError("test word length: " + word.length());
+            Editable text = new SpannableStringBuilder();
+            Selection.setSelection(text, 0);
+            Service service = open(handle, editable(context, text));
+            type(service, word);
+            if (!text.toString().equals(word)) {
+                throw new AssertionError("long composition: " + text);
+            }
+            int composingStart = BaseInputConnection.getComposingSpanStart(text);
+            int composingEnd = BaseInputConnection.getComposingSpanEnd(text);
+            if (composingEnd - composingStart != 65) {
+                throw new AssertionError("long composition span: " + composingStart + ".." + composingEnd);
+            }
+            type(service, " ");
+            if (!text.toString().equals(word + " ")) {
+                throw new AssertionError("long commit: " + text);
+            }
+        } finally {
+            Native.nativeDestroy(handle);
+        }
+    }
+
+    /** API 31+ connection whose editor caps its reads and reports no absolute offset. */
+    private static final class Limited {
+        static BaseInputConnection create(Context context, Editable text, int limit) {
+            return new BaseInputConnection(new View(context), true) {
+                @Override public Editable getEditable() { return text; }
+                @Override public CharSequence getTextBeforeCursor(int length, int flags) {
+                    return super.getTextBeforeCursor(Math.min(length, limit), flags);
+                }
+                @Override public SurroundingText getSurroundingText(
+                        int beforeLength, int afterLength, int flags) {
+                    return null;
+                }
+            };
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
             error.printStackTrace();
@@ -89,6 +200,12 @@ public final class CursorSmoke {
         check(context, args[0], "메모: ", "dkssud", 0, 2, false);
         check(context, args[0], "hello ", "hello", 5, 5, false);
         check(context, args[0], "hello ", "hello", 5, 5, true);
-        System.out.println("PASS: Android service cursor moves/selection/repeated text/normal typing");
+        check(context, args[0], repeat("메모 ", 24), "dkssud", 0, 0, false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            checkWindowEnd(context, args[0]);
+            checkLimited(context, args[0]);
+            checkLongComposition(context, args[0]);
+        }
+        System.out.println("PASS: Android service cursor/window/limited/long composition");
     }
 }

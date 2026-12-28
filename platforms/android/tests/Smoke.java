@@ -14,7 +14,7 @@ public final class Smoke {
         }
     }
     private static void press(long handle, int kind, char key) {
-        String reply = Native.nativeKey(handle, kind, key, field);
+        String reply = Native.nativeKey(handle, kind, key, field, 0);
         apply(reply);
         if (reply.startsWith("0")) field += key;
     }
@@ -40,16 +40,16 @@ public final class Smoke {
             if (!readings.equals("\u00011hello\u0001" + "0ㅗ디ㅣㅐ")) {
                 throw new AssertionError("readings: " + readings);
             }
-            apply(Native.nativeChooseReading(handle, 1, field));
+            apply(Native.nativeChooseReading(handle, 1, field, 0));
             press(handle, Native.PRINTABLE, ' ');
             if (!field.equals("안녕 hello ㅗ디ㅣㅐ ")) throw new AssertionError("chosen: " + field);
-            apply(Native.nativeCycleMode(handle, field));
+            apply(Native.nativeCycleMode(handle, field, 0));
             if (Native.nativeMode(handle) != Native.MODE_KOREAN) throw new AssertionError("not Korean");
-            apply(Native.nativeCycleMode(handle, field));
+            apply(Native.nativeCycleMode(handle, field, 0));
             if (Native.nativeMode(handle) != Native.MODE_ENGLISH) throw new AssertionError("not English");
-            String passed = Native.nativeKey(handle, Native.LETTER, 'x', field);
+            String passed = Native.nativeKey(handle, Native.LETTER, 'x', field, 0);
             if (!passed.startsWith("0")) throw new AssertionError("English-mode key was consumed");
-            apply(Native.nativeCycleMode(handle, field));
+            apply(Native.nativeCycleMode(handle, field, 0));
             if (Native.nativeMode(handle) != Native.MODE_AUTO) throw new AssertionError("not tacit");
             Native.nativeReset(handle);
             System.out.println("PASS: Android JNI create/activate/Korean/English/readings/modes/reset/destroy");
