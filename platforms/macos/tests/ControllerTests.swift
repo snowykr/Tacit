@@ -3527,6 +3527,19 @@ struct ControllerTests {
     }
 
     private static func testAXBindingRefusals() {
+        for read in [1, 2] {
+            let (client, controller) = localFixture()
+            let newer = RecordingClient(text: "")
+            controller.captureReaderCallback = {
+                onRead(client, number: read) {
+                    controller.activateServer(newer)
+                    precondition(press("g", keyCode: 0, controller: controller, client: newer))
+                }
+            }
+            precondition(!press("d", keyCode: 0, controller: controller, client: client),
+                         "superseded nil-reader observation must forward unissued input")
+            precondition(client.documentText == "한글 " && newer.nativeMarkedRange.length == 1)
+        }
         for mode in ["foreign", "access", "nil reader"] {
             let (client, controller) = localFixture()
             let inject = {

@@ -1763,16 +1763,17 @@ class TacitController: IMKInputController {
             let text = String(op.dropFirst())
             switch op.first {
             case "M":
+                let interrupted = !requireUnmarked && consumed
                 let start: Int?
                 if composition.markedText != nil {
                     start = composition.start
                 } else {
-                    guard let access = hasAccess(input, token) else { return consumed }
+                    guard let access = hasAccess(input, token) else { return interrupted }
                     if access {
                         let selected = input.selectedRange()
-                        guard current(token) else { return consumed }
+                        guard current(token) else { return interrupted }
                         let marked = input.markedRange()
-                        guard current(token) else { return consumed }
+                        guard current(token) else { return interrupted }
                         if requireUnmarked, !RecentRange.isAbsentMark(marked) {
                             return abandonBoundaryMark()
                         }
@@ -1787,12 +1788,12 @@ class TacitController: IMKInputController {
                            let bundle = nativeBundle {
                             let revision = dispatchRevision, history = historyRevision
                             let reader = captureCommittedTextReader(expectedBundle: bundle)
-                            guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                            guard current(token), dispatchRevision == revision, historyRevision == history else { return interrupted }
                             if reader != nil || requireUnmarked {
                                 let originalSelection = input.selectedRange()
-                                guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                                guard current(token), dispatchRevision == revision, historyRevision == history else { return interrupted }
                                 let originalMark = input.markedRange()
-                                guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
+                                guard current(token), dispatchRevision == revision, historyRevision == history else { return interrupted }
                                 guard originalSelection == selected, RecentRange.isAbsentMark(originalMark) else {
                                     committedAuthorityRetired = true
                                     if requireUnmarked { return abandonBoundaryMark() }
@@ -1812,7 +1813,7 @@ class TacitController: IMKInputController {
                         committedAuthorityRetired = false
                     }
                 }
-                guard current(token) else { return consumed }
+                guard current(token) else { return interrupted }
                 composition.mark(text, at: start)
                 input.setMarkedText(markedText(text), selectionRange: NSRange(location: text.utf16.count, length: 0), replacementRange: noRange)
             case "B": deleting = Int(text) ?? 0
