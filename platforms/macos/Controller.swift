@@ -469,7 +469,8 @@ class TacitController: IMKInputController {
             return false
         }
         if applying { return true }
-        if boundaryPending {
+        let followsBoundary = boundaryPending
+        if followsBoundary {
             // No ordinary key has been dispatched yet. A superseded receipt
             // must not consume it or authorize a write over a foreign mark.
             guard acknowledgeCapture(input, boundary: true, token: token), current(token) else { return false }
@@ -513,7 +514,9 @@ class TacitController: IMKInputController {
             }
         }
         guard current(token) else { return false }
-        guard let before = textBeforeCaret(input, token), current(token) else { return current(token) }
+        guard let before = textBeforeCaret(input, token, requireUnmarked: followsBoundary), current(token) else {
+            return !followsBoundary && current(token)
+        }
         if event.modifierFlags.contains(.option), event.keyCode == 49 {
             invalidateHistory()
             guard current(token) else { return false }
@@ -531,7 +534,8 @@ class TacitController: IMKInputController {
         }
         guard current(token) else { return false }
         dispatchRevision &+= 1
-        let consumed = run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token)
+        let consumed = run(ts_key(ime, kind.rawValue, scalar, before.text, before.bridgeStart), input, token,
+                           requireUnmarked: followsBoundary)
         guard candidateDelete, current(token) else { return consumed }
         if consumed { invalidateHistory(); return consumed }
         prepareDelete(input, token)
@@ -608,7 +612,7 @@ class TacitController: IMKInputController {
     }
 
     /// Optional ordinary context. Never query unreliable echoes while owning an ordinary mark.
-    private func textBeforeCaret(_ input: IMKTextInput, _ token: Session) -> InputContext? {
+    private func textBeforeCaret(_ input: IMKTextInput, _ token: Session, requireUnmarked: Bool = false) -> InputContext? {
         let revision = dispatchRevision
         let field = capturedField, history = historyRevision
         func invalidateHistory() { self.invalidateHistory(field, dispatch: revision, history: history) }
@@ -625,6 +629,7 @@ class TacitController: IMKInputController {
         guard uninterrupted() else { return nil }
         let marked = input.markedRange()
         guard uninterrupted() else { return nil }
+        if requireUnmarked, !RecentRange.isAbsentMark(marked) { invalidateHistory(); return nil }
         guard let _ = RecentRange(selected) else {
             invalidateHistory()
             return InputContext(text: nil, start: nil)
@@ -1735,7 +1740,8 @@ class TacitController: IMKInputController {
     }
 
     /// Ordinary M/I/B stays separate: it is never a historical replacement fallback.
-    private func run(_ reply: UnsafeMutablePointer<CChar>?, _ input: IMKTextInput, _ token: Session) -> Bool {
+    private func run(_ reply: UnsafeMutablePointer<CChar>?, _ input: IMKTextInput, _ token: Session,
+                     requireUnmarked: Bool = false) -> Bool {
         guard let reply = reply else { return false }
         defer { ts_string_free(reply) }
         let out = String(cString: reply)
@@ -1759,6 +1765,11 @@ class TacitController: IMKInputController {
                         guard current(token) else { return consumed }
                         let marked = input.markedRange()
                         guard current(token) else { return consumed }
+                        if requireUnmarked, !RecentRange.isAbsentMark(marked) {
+                            // Core has started a new word, but no native mark belongs to it.
+                            discard(token)
+                            return false
+                        }
                         start = InputTextContext(selected: selected, marked: marked).replacementStart
                         // Capture the ORIGINAL field before the first native mark. No text
                         // is read here and no AX/native coordinate agreement is assumed.
@@ -1778,7 +1789,7 @@ class TacitController: IMKInputController {
                                 guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
                                 guard originalSelection == selected, RecentRange.isAbsentMark(originalMark) else {
                                     committedAuthorityRetired = true
-                                    discard(token); return consumed
+                                    discard(token); return !requireUnmarked && consumed
                                 }
                                 capturedField = CapturedField(session: token, history: history, reader: reader,
                                                               originalStart: start)

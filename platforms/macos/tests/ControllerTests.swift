@@ -3527,9 +3527,10 @@ struct ControllerTests {
     }
 
     private static func testAXBindingRefusals() {
-        do {
+        // Boundary, ordinary context, then first marked-text operation.
+        for read in [7, 9, 13, 15] {
             let (client, controller) = localFixture()
-            onRead(client, number: 7) {
+            onRead(client, number: read) {
                 client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
                                      replacementRange: NSRange(location: 0, length: 2))
             }
