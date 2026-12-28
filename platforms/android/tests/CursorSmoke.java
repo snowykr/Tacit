@@ -128,14 +128,22 @@ public final class CursorSmoke {
             BaseInputConnection ic = editable(context, text);
             Service service = open(handle, ic);
             type(service, "hello ");
+            if (!text.toString().equals(prefix + "hello tail")) throw new AssertionError("before selection: " + text);
             ic.setSelection(64, 68);
+            if (Selection.getSelectionStart(text) != 64 || Selection.getSelectionEnd(text) != 68) {
+                throw new AssertionError("initial selection: " + Selection.getSelectionStart(text) + ".." + Selection.getSelectionEnd(text));
+            }
+            SurroundingText probe = ic.getSurroundingText(64, 0, 0);
+            if (probe != null && probe.getSelectionStart() == probe.getSelectionEnd()) {
+                throw new AssertionError("selection not exposed: " + probe.getSelectionStart() + ", selected=" + ic.getSelectedText(0));
+            }
             KeyEvent cycle = new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
                     KeyEvent.KEYCODE_ESCAPE, 0, KeyEvent.META_SHIFT_ON);
             java.lang.reflect.Method send = TacitIme.class.getDeclaredMethod("send", InputConnection.class,
                     int.class, int.class, int.class, boolean.class);
             send.setAccessible(true);
             if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)) {
-                throw new AssertionError("selected range must not be cycled");
+                throw new AssertionError("selected range must not be cycled: " + text + " " + Selection.getSelectionStart(text) + ".." + Selection.getSelectionEnd(text));
             }
             if (!text.toString().equals(prefix + "hello tail") || Selection.getSelectionStart(text) != 64
                     || Selection.getSelectionEnd(text) != 68) throw new AssertionError("selected text replaced: " + text);
