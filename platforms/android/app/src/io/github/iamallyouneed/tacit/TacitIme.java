@@ -763,9 +763,13 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
                 requestSelection.hintMaxLines = 1;
                 ExtractedText current = ic.getExtractedText(requestSelection, 0);
                 if (current == null || current.startOffset < 0 || current.selectionStart < 0
-                        || current.selectionStart != current.selectionEnd) return null;
-                position = current.startOffset + current.selectionStart;
-                if (position != caret) return null;
+                        || current.selectionStart != current.selectionEnd
+                        || (long) current.startOffset + current.selectionStart != caret) {
+                    // A refused correction must not leave an old word available to the next key.
+                    detachComposition(ic);
+                    caret = -1;
+                    return null;
+                }
             }
             int origin = !selected && text != null && position >= suffix.length()
                     ? position - suffix.length() : -1;
@@ -774,11 +778,16 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
         if (window.selected || window.text.length() < composingLength) {
             // A shortened mark and a moved caret can look exactly like a clipped suffix.
             // Keep the host text, but never reconstruct a word at an unverified location.
-            ic.finishComposingText();
-            Native.nativeReset(ime);
-            composingLength = 0;
+            detachComposition(ic);
         }
         return window;
+    }
+
+    private void detachComposition(InputConnection ic) {
+        boolean hadMark = composingLength > 0;
+        composingLength = 0;
+        Native.nativeReset(ime);
+        if (hadMark) ic.finishComposingText();
     }
 
     private String keyReply(InputConnection ic, int kind, int ch) {

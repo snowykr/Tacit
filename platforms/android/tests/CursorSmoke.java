@@ -170,6 +170,20 @@ public final class CursorSmoke {
                     || !text.toString().equals("hello hello ")) throw new AssertionError("stale position: " + text);
 
             Native.nativeActivate(handle, "cursor-smoke");
+            text.replace(0, text.length(), "hello ");
+            Selection.setSelection(text, 6);
+            service = open(handle, ic);
+            service.onUpdateSelection(0, 0, 6, 6, -1, -1);
+            type(service, "hello");
+            ic.finishComposingText();
+            ic.setSelection(0, 0);
+            if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)
+                    || !Native.nativeReadings(handle).isEmpty()) throw new AssertionError("stale composition retained");
+            ic.setSelection(5, 5);
+            send.invoke(service, ic, Native.PRINTABLE, (int) ' ', KeyEvent.KEYCODE_SPACE, true);
+            if (!text.toString().equals("hello  hello")) throw new AssertionError("duplicate after refusal: " + text);
+
+            Native.nativeActivate(handle, "cursor-smoke");
             text.replace(0, text.length(), "tail");
             Selection.setSelection(text, 0);
             ic = editable(context, text);
