@@ -127,6 +127,9 @@ pub struct DecisionContext {
     /// A digit follows the token right away (p95, v0.9.7, k8s): the letters next to it are
     /// more likely a name than Korean.
     pub before_digit: bool,
+    /// The session is still showing an English token with an internal hyphen.
+    /// A possible long vowel alone shouldn't change its reading.
+    pub english_hyphen: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -459,7 +462,29 @@ impl DecisionEngine for HeuristicEngine {
             .japanese
             // Korean Shift evidence only admits a Korean reading, not unrelated Japanese candidates.
             .filter(|_| !shift_overlap)
-            .and_then(|model| model.score(keys, context.partial && !known));
+            .and_then(|model| {
+                let score = model.score(keys, context.partial && !known)?;
+                if context.english_hyphen && self.english_on {
+                    // Require evidence beyond the non-letter penalty. Compare a finished
+                    // reading with the English letters alone, but keep the ordinary partial
+                    // score and rendering (including pending n) when Japanese qualifies.
+                    let reading = &score.composition;
+                    if keys.ends_with('-') || reading.stray_letters != 0
+                        || !matches!(reading.pending.as_str(), "" | "n")
+                    {
+                        return None;
+                    }
+                    let finished = if reading.pending.is_empty() {
+                        model.log_probability(&reading.text, false) / count
+                    } else {
+                        model.score(keys, false)?.average_log_probability
+                    };
+                    if finished + self.japanese_offset <= self.english.average_log_probability(keys) {
+                        return None;
+                    }
+                }
+                Some(score)
+            });
         // English words inside a Japanese phrase (googlede…) score as segmented Japanese,
         // not as kana with stray letters.
         #[cfg(feature = "japanese")]

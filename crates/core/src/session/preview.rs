@@ -41,6 +41,14 @@ impl InputSession {
             partial,
             after_digit: self.word_after_digit,
             before_digit: self.word_before_digit,
+            english_hyphen: self.word.preview_language() == Some(Language::English)
+                && matches!(self.previous_language, None | Some(Language::English))
+                && self.word.keys().contains('-')
+                && self
+                    .word
+                    .keys()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'-'),
         };
         let mut d = self.engine.decide(self.word.keys(), &ctx);
         // A completed Korean ending on a known English stem must be visible before confirmation.

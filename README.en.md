@@ -243,6 +243,7 @@ kyouhagoogledekensaku ⏎ →  今日はgoogleで検索   (English words inside 
 - Quality is below Mozc/Apple. If the first candidate is wrong, Space to the next (e.g. `ほん` → ホン, 本); correct it twice and it comes first next time.
 - *Convert while typing* (`liveConversion`) shows the first candidate as you type.
 - *Full-width digits/space* are off by default; `"fullWidth": false` in an app rule keeps half-width in that app (terminals).
+- When a word is showing in English, a hyphen keeps ambiguous input like `to-do` as typed. A clear reading like `me-ru` still becomes `めーる`. For `mo-do` → `もーど`, press Esc while composing (Shift+Esc when the app owns Esc).
 - Inside a phrase `, . ? ! -` become 、。？！ー; a symbol after Japanese becomes its own word, committed by Return or the next word.
 - To rebuild the dictionary data see `tools/build_ipadic.py` (needs IPADIC sources and a wordfreq zipf JSON).
 
