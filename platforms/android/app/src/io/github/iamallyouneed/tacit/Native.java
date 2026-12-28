@@ -27,19 +27,22 @@ final class Native {
 
     static native void nativeActivate(long handle, String packageName);
 
-    /** "1" or "0" (key consumed), then each edit command preceded by U+0001. */
-    static native String nativeKey(long handle, int kind, int ch, String before);
+    /**
+     * "1" or "0" (key consumed), then each edit command preceded by U+0001.
+     * beforeStart is the UTF-16 offset of before in the editor, or -1 when unknown.
+     */
+    static native String nativeKey(long handle, int kind, int ch, String before, int beforeStart);
 
     static native void nativeReset(long handle);
 
-    /** Next mode: tacit, Korean, English. Same reply as nativeKey. */
-    static native String nativeCycleMode(long handle, String before);
+    /** Next mode: tacit, Korean, English. Same reply and beforeStart as nativeKey. */
+    static native String nativeCycleMode(long handle, String before, int beforeStart);
 
     static native int nativeMode(long handle);
 
     /** Each reading of the word being typed preceded by U+0001 and "1" if shown, else "0". */
     static native String nativeReadings(long handle);
 
-    /** Reads the word as the index-th reading. Same reply as nativeKey. */
-    static native String nativeChooseReading(long handle, int index, String before);
+    /** Reads the word as the index-th reading. Same reply and beforeStart as nativeKey. */
+    static native String nativeChooseReading(long handle, int index, String before, int beforeStart);
 }

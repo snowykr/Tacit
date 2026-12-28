@@ -10,6 +10,7 @@ import android.inputmethodservice.Keyboard;
 import android.inputmethodservice.KeyboardView;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.os.Build;
 import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -20,8 +21,11 @@ import android.view.View;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.SurroundingText;
 import android.widget.LinearLayout;
 import android.widget.Button;
 import android.widget.ImageButton;
@@ -46,7 +50,10 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
 
     private long ime;
     private boolean active;
-    private boolean composing;
+    /** UTF-16 length of the composition Rust owns, so the editor request can include all of it. */
+    private int composingLength;
+    // Older editors supply absolute selection updates separately from the text window.
+    private int caret = -1;
     /** Keys whose down event was consumed: their up event is too. */
     private final Set<Integer> swallowed = new HashSet<>();
 
@@ -171,7 +178,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
                     InputConnection ic = getCurrentInputConnection();
                     if (ic == null) return;
                     feedback();
-                    if (active) apply(ic, Native.nativeKey(ime, Native.OTHER, 0, before(ic)));
+                    if (active) apply(ic, keyReply(ic, Native.OTHER, 0));
                     if (ic.commitText(emoji, 1)) refresh();
                 });
                 line.addView(button, new LinearLayout.LayoutParams(0, -1, 1));
@@ -193,7 +200,8 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
         active = ime != 0 && isTextField(info);
-        composing = false;
+        caret = active && info.initialSelStart == info.initialSelEnd ? info.initialSelStart : -1;
+        composingLength = 0;
         swallowed.clear();
         closePanels();
         if (active) Native.nativeActivate(ime, info.packageName);
@@ -216,7 +224,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     @Override
     public void onFinishInput() {
         closePanels();
-        composing = false;
+        composingLength = 0;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.finishComposingText();
         if (ime != 0) Native.nativeReset(ime);
@@ -234,10 +242,11 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
                 candidatesStart, candidatesEnd);
-        if (!active || !composing) return;
+        caret = newSelStart == newSelEnd ? newSelStart : -1;
+        if (!active || composingLength == 0) return;
         if (newSelStart == candidatesEnd && newSelEnd == candidatesEnd) return;
         // A moved caret must detach both the editor's composing span and Rust's old word.
-        composing = false;
+        composingLength = 0;
         Native.nativeReset(ime);
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) ic.finishComposingText();
@@ -267,7 +276,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
 
         boolean consumed;
         if (keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH) {
-            apply(ic, Native.nativeCycleMode(ime, before(ic)));
+            apply(ic, cycleModeReply(ic));
             consumed = true;
         } else {
             int kind = kindOf(keyCode, event);
@@ -364,7 +373,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
                 return;
             case CODE_MODE:
                 InputConnection ic = getCurrentInputConnection();
-                if (ic != null && active) apply(ic, Native.nativeCycleMode(ime, before(ic)));
+                if (ic != null && active) apply(ic, cycleModeReply(ic));
                 refresh();
                 return;
             case Keyboard.KEYCODE_DELETE:
@@ -470,7 +479,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     }
 
     private String enterLabel() {
-        if (composing) return getString(R.string.confirm);
+        if (composingLength > 0) return getString(R.string.confirm);
         EditorInfo info = getCurrentInputEditorInfo();
         if (info == null || (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return "⏎";
         switch (info.imeOptions & EditorInfo.IME_MASK_ACTION) {
@@ -543,7 +552,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             InputConnection ic = getCurrentInputConnection();
             if (ic == null || !active) return false;
             for (int i = 0; i < 3 && Native.nativeMode(ime) != item.getItemId(); i++) {
-                apply(ic, Native.nativeCycleMode(ime, before(ic)));
+                apply(ic, cycleModeReply(ic));
             }
             refresh();
             return true;
@@ -602,7 +611,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     private void moveCursor(int steps) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
-        if (active) apply(ic, Native.nativeKey(ime, Native.OTHER, 0, before(ic)));
+        if (active) apply(ic, keyReply(ic, Native.OTHER, 0));
         for (int i = 0; i < Math.abs(steps); i++) {
             sendDownUpKeyEvents(steps < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT);
         }
@@ -681,7 +690,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
             if (text == null || text.length() == 0) { openClipboard(); return; }
             feedback();
-            if (active) apply(ic, Native.nativeKey(ime, Native.OTHER, 0, before(ic)));
+            if (active) apply(ic, keyReply(ic, Native.OTHER, 0));
             if (!ic.commitText(text.toString(), 1)) {
                 openClipboard();
                 clipboardPreview.setText(R.string.paste_unavailable);
@@ -699,15 +708,103 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     private void chooseReading(int index) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || !active) return;
-        apply(ic, Native.nativeChooseReading(ime, index, before(ic)));
+        apply(ic, chooseReadingReply(ic, index));
         refresh();
     }
 
     // MARK: - Shared
 
-    private static String before(InputConnection ic) {
-        CharSequence text = ic.getTextBeforeCursor(BEFORE_CARET, 0);
-        return text == null ? "" : text.toString();
+    private static final class Before {
+        final String text;
+        final int start;
+
+        final boolean selected;
+
+        Before(String text, int start, boolean selected) {
+            this.text = text;
+            this.start = start;
+            this.selected = selected;
+        }
+    }
+
+    /** API 31+ absolute offset; kept in its own class so older Android never resolves it. */
+    private static final class Surrounding {
+        static Before before(InputConnection ic, int request) {
+            SurroundingText around = ic.getSurroundingText(request, 0, 0);
+            if (around == null) return null;
+            CharSequence text = around.getText();
+            int offset = around.getOffset();
+            int start = around.getSelectionStart();
+            int end = around.getSelectionEnd();
+            if (text == null || start < 0 || end < 0
+                    || start > text.length() || end > text.length()) return null;
+            // The bridge mirrors a collapsed caret only. Never authorize replacement
+            // of the preceding word while there is a selection to its right.
+            if (start != end) return new Before("", -1, true);
+            if (offset < 0) return null;
+            return new Before(text.subSequence(0, start).toString(), offset, false);
+        }
+    }
+
+    /** What the editor holds before the caret, and its absolute start when the editor reports it. */
+    private Before before(InputConnection ic, boolean correction) {
+        int request = Math.max(BEFORE_CARET, composingLength);
+        Before window = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? Surrounding.before(ic, request) : null;
+        if (window == null) {
+            CharSequence text = ic.getTextBeforeCursor(request, 0);
+            String suffix = text == null ? "" : text.toString();
+            boolean selected = !TextUtils.isEmpty(ic.getSelectedText(0));
+            int position = caret;
+            if (correction && !selected) {
+                // Selection callbacks may lag behind a cursor move. Never authorize a
+                // destructive cycle from a cached caret and a matching repeated word.
+                ExtractedTextRequest requestSelection = new ExtractedTextRequest();
+                requestSelection.hintMaxChars = 1;
+                requestSelection.hintMaxLines = 1;
+                ExtractedText current = ic.getExtractedText(requestSelection, 0);
+                if (current == null || current.startOffset < 0 || current.selectionStart < 0
+                        || current.selectionStart != current.selectionEnd
+                        || (long) current.startOffset + current.selectionStart != caret) {
+                    // A refused correction must not leave an old word available to the next key.
+                    detachComposition(ic);
+                    caret = -1;
+                    return null;
+                }
+            }
+            int origin = !selected && text != null && position >= suffix.length()
+                    ? position - suffix.length() : -1;
+            window = new Before(suffix, origin, selected);
+        }
+        if (window.selected || window.text.length() < composingLength) {
+            // A shortened mark and a moved caret can look exactly like a clipped suffix.
+            // Keep the host text, but never reconstruct a word at an unverified location.
+            detachComposition(ic);
+        }
+        return window;
+    }
+
+    private void detachComposition(InputConnection ic) {
+        composingLength = 0;
+        Native.nativeReset(ime);
+        // A restarted service may have lost its length while the editor still has a span.
+        ic.finishComposingText();
+    }
+
+    private String keyReply(InputConnection ic, int kind, int ch) {
+        boolean correction = kind == Native.CYCLE || kind == Native.ESCAPE;
+        Before before = before(ic, correction);
+        if (before == null || (before.selected && correction)) return "0";
+        return Native.nativeKey(ime, kind, ch, before.text, before.start);
+    }
+
+    private String cycleModeReply(InputConnection ic) {
+        Before before = before(ic, false);
+        return Native.nativeCycleMode(ime, before.text, before.start);
+    }
+
+    private String chooseReadingReply(InputConnection ic, int index) {
+        Before before = before(ic, false);
+        return Native.nativeChooseReading(ime, index, before.text, before.start);
     }
 
     /**
@@ -715,7 +812,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
      * is to handle it itself.
      */
     private boolean send(InputConnection ic, int kind, int ch, int keyCode, boolean soft) {
-        String reply = Native.nativeKey(ime, kind, ch, before(ic));
+        String reply = keyReply(ic, kind, ch);
         if (apply(ic, reply)) return true;
         // A word just went in and the app is to get the key: the app would act on it before our
         // edit arrives (and put the caret before it), so the key follows the word on the same
@@ -731,7 +828,9 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
         switch (kind) {
             case Native.LETTER:
             case Native.PRINTABLE:
-                ic.commitText(new String(Character.toChars(ch)), 1);
+                String typed = new String(Character.toChars(ch));
+                if (ic.commitText(typed, 1) && caret >= 0) caret += typed.length();
+                else caret = -1;
                 break;
             case Native.ENTER:
                 enter(ic);
@@ -765,15 +864,22 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
                 String rest = parts[i].substring(1);
                 switch (parts[i].charAt(0)) {
                     case 'M':
-                        composing = !rest.isEmpty();
-                        ic.setComposingText(rest, 1);
+                        if (caret >= composingLength) caret += rest.length() - composingLength;
+                        else caret = -1;
+                        composingLength = rest.length();
+                        if (!ic.setComposingText(rest, 1)) caret = -1;
                         break;
                     case 'I':
-                        composing = false;
-                        ic.commitText(rest, 1);
+                        if (caret >= composingLength) caret += rest.length() - composingLength;
+                        else caret = -1;
+                        composingLength = 0;
+                        if (!ic.commitText(rest, 1)) caret = -1;
                         break;
                     case 'B':
-                        ic.deleteSurroundingText(Integer.parseInt(rest), 0);
+                        int count = Integer.parseInt(rest);
+                        if (caret >= count) caret -= count;
+                        else caret = -1;
+                        if (!ic.deleteSurroundingText(count, 0)) caret = -1;
                         break;
                     default:
                         break;

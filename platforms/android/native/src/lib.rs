@@ -1,5 +1,6 @@
 //! JNI surface of the Android input method: a handful of functions, no logic. The Java side
-//! (`Native.java`) passes keys and the text before the caret, and applies the commands returned.
+//! (`Native.java`) passes keys, the text before the caret, and its absolute start when known,
+//! and applies the commands returned.
 
 pub use tacit_core::session::bridge as ime;
 
@@ -48,6 +49,23 @@ fn reply(env: &JNIEnv, s: &str) -> jstring {
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
+/// `before_start` is the UTF-16 offset of `before` in the editor, or negative when unknown.
+fn before_start(start: jint) -> Option<usize> {
+    usize::try_from(start).ok()
+}
+
+fn service_key(ime: &mut Ime, kind: jint, ch: char, before: &str, start: jint) -> String {
+    ime.key(kind, ch, Some(before), before_start(start))
+}
+
+fn service_cycle_mode(ime: &mut Ime, before: &str, start: jint) -> String {
+    ime.cycle_mode(Some(before), before_start(start))
+}
+
+fn service_choose_reading(ime: &mut Ime, index: jint, before: &str, start: jint) -> String {
+    ime.choose_reading(index.max(0) as usize, Some(before), before_start(start))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_iamallyouneed_tacit_Native_nativeCreate(
     mut env: JNIEnv,
@@ -90,11 +108,12 @@ pub extern "system" fn Java_io_github_iamallyouneed_tacit_Native_nativeKey(
     kind: jint,
     ch: jint,
     before: JString,
+    before_start: jint,
 ) -> jstring {
     let before = text(&mut env, &before);
     let ch = char::from_u32(ch as u32).unwrap_or('\0');
     let out = with(handle, "0".to_string(), |ime| {
-        ime.key(kind, ch, Some(&before), Some(0))
+        service_key(ime, kind, ch, &before, before_start)
     });
     reply(&env, &out)
 }
@@ -114,10 +133,11 @@ pub extern "system" fn Java_io_github_iamallyouneed_tacit_Native_nativeCycleMode
     _: JClass,
     handle: jlong,
     before: JString,
+    before_start: jint,
 ) -> jstring {
     let before = text(&mut env, &before);
     let out = with(handle, "0".to_string(), |ime| {
-        ime.cycle_mode(Some(&before), Some(0))
+        service_cycle_mode(ime, &before, before_start)
     });
     reply(&env, &out)
 }
@@ -148,10 +168,242 @@ pub extern "system" fn Java_io_github_iamallyouneed_tacit_Native_nativeChooseRea
     handle: jlong,
     index: jint,
     before: JString,
+    before_start: jint,
 ) -> jstring {
     let before = text(&mut env, &before);
     let out = with(handle, "0".to_string(), |ime| {
-        ime.choose_reading(index.max(0) as usize, Some(&before), Some(0))
+        service_choose_reading(ime, index, &before, before_start)
     });
     reply(&env, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ime::{CYCLE, LETTER, MODE_KOREAN, PRINTABLE};
+
+    const BEFORE_CARET: usize = 64;
+
+    struct Editor {
+        ime: Ime,
+        /// Text before the caret (BMP only here, so chars are UTF-16 units).
+        text: Vec<char>,
+        composing: usize,
+        /// Whether `getSurroundingText` reports the absolute offset.
+        offset: bool,
+        /// An editor that caps how much text before the caret it returns.
+        limit: Option<usize>,
+    }
+
+    impl Editor {
+        fn new(tag: &str) -> Self {
+            Self::configured(tag, true, None)
+        }
+
+        fn limited(tag: &str, limit: usize) -> Self {
+            Self::configured(tag, false, Some(limit))
+        }
+
+        fn configured(tag: &str, offset: bool, limit: Option<usize>) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("ts-android-clipped-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut ime = new_ime(&dir);
+            ime.activate("com.example.notes");
+            Self {
+                ime,
+                text: Vec::new(),
+                composing: 0,
+                offset,
+                limit,
+            }
+        }
+
+        /// What `TacitIme.before(InputConnection)` sends, with the request grown to the owned
+        /// composition length and the actual start passed only when the editor reports it.
+        fn before(&self) -> (String, i32) {
+            let request = BEFORE_CARET.max(self.composing);
+            let window = self.limit.map_or(request, |limit| limit.min(request));
+            let start = self.text.len().saturating_sub(window);
+            let before: String = self.text[start..].iter().collect();
+            (before, if self.offset { start as i32 } else { -1 })
+        }
+
+        fn apply(&mut self, reply: &str) -> bool {
+            let mut parts = reply.split('\u{1}');
+            let consumed = parts.next() == Some("1");
+            for op in parts {
+                let (tag, rest) = op.split_at(1);
+                match tag {
+                    "M" | "I" => {
+                        self.text.truncate(self.text.len() - self.composing);
+                        self.text.extend(rest.chars());
+                        self.composing = if tag == "M" { rest.chars().count() } else { 0 };
+                    }
+                    "B" => {
+                        let n: usize = rest.parse().unwrap();
+                        self.text.truncate(self.text.len() - n);
+                    }
+                    other => panic!("unknown command {other}"),
+                }
+            }
+            consumed
+        }
+
+        fn press(&mut self, kind: i32, ch: char) {
+            let (before, start) = self.before();
+            let reply = service_key(&mut self.ime, kind, ch, &before, start);
+            if !self.apply(&reply) {
+                match kind {
+                    LETTER | PRINTABLE => self.text.push(ch),
+                    _ => {}
+                }
+            }
+        }
+
+        fn type_str(&mut self, s: &str) {
+            for ch in s.chars() {
+                let kind = if ch.is_ascii_alphabetic() {
+                    LETTER
+                } else {
+                    PRINTABLE
+                };
+                self.press(kind, ch);
+            }
+        }
+
+        fn cycle_mode(&mut self) -> String {
+            let (before, start) = self.before();
+            let reply = service_cycle_mode(&mut self.ime, &before, start);
+            self.apply(&reply);
+            reply
+        }
+
+        fn choose_reading(&mut self, index: i32) -> String {
+            let (before, start) = self.before();
+            let reply = service_choose_reading(&mut self.ime, index, &before, start);
+            self.apply(&reply);
+            reply
+        }
+
+        fn full(&self) -> String {
+            self.text.iter().collect()
+        }
+    }
+
+    fn long_prefix() -> String {
+        "메모 ".repeat(24)
+    }
+
+    fn with_prefix(tag: &str) -> (Editor, String) {
+        let prefix = long_prefix();
+        assert!(prefix.encode_utf16().count() > BEFORE_CARET);
+        let mut e = Editor::new(tag);
+        e.text.extend(prefix.chars());
+        (e, prefix)
+    }
+
+    #[test]
+    fn exact_window_shift_escape_cycles_the_committed_word() {
+        let prefix = "가".repeat(58);
+        let mut e = Editor::new("exact");
+        e.text.extend(prefix.chars());
+        e.type_str("hello ");
+        assert_eq!(e.text.len(), BEFORE_CARET);
+        e.press(CYCLE, '\0');
+        assert_eq!(e.full(), format!("{prefix}ㅗ디ㅣㅐ "));
+    }
+
+    #[test]
+    fn limited_editor_preserves_dk_composition_without_a_fake_origin() {
+        let prefix = "메모 ".repeat(11);
+        assert!(prefix.encode_utf16().count() > 32);
+        let mut e = Editor::limited("limited", 32);
+        e.text.extend(prefix.chars());
+        e.type_str("dk");
+        assert_eq!(e.composing, 1);
+        assert_eq!(e.full(), format!("{prefix}아"));
+        e.press(PRINTABLE, ' ');
+        assert_eq!(e.full(), format!("{prefix}아 "));
+    }
+
+    #[test]
+    fn long_composition_grows_the_window() {
+        let word = "hello".repeat(13);
+        assert_eq!(word.encode_utf16().count(), 65);
+        let mut e = Editor::new("long");
+        e.type_str(&word);
+        assert_eq!(e.composing, 65);
+        e.press(PRINTABLE, ' ');
+        assert_eq!(e.full(), format!("{word} "));
+    }
+
+    #[test]
+    fn shorter_matching_suffix_does_not_restore_a_detached_word() {
+        let mut e = Editor::limited("detached", 32);
+        e.type_str("hellohello");
+        e.composing = 0;
+        e.text.truncate(5);
+        e.press(PRINTABLE, ' ');
+        assert_eq!(e.full(), "hello ");
+    }
+
+    #[test]
+    fn clipped_before_windows_have_unknown_document_start() {
+        assert_eq!(before_start(-1), None);
+        assert_eq!(before_start(17), Some(17));
+        let (e, prefix) = with_prefix("window");
+        let (before, start) = e.before();
+        assert_eq!(before.encode_utf16().count(), BEFORE_CARET);
+        assert_eq!(start as usize, prefix.encode_utf16().count() - BEFORE_CARET);
+        let mut e = Editor::limited("unknown-window", 32);
+        e.text.extend(prefix.chars());
+        let (before, start) = e.before();
+        assert_eq!(before.encode_utf16().count(), 32);
+        assert_eq!(start, -1);
+    }
+
+    #[test]
+    fn clipped_key_preserves_composition_and_commit() {
+        let (mut e, prefix) = with_prefix("key");
+        e.type_str("dkssud ");
+        assert_eq!(e.full(), format!("{prefix}안녕 "));
+    }
+
+    #[test]
+    fn clipped_key_preserves_context_across_words() {
+        let (mut e, prefix) = with_prefix("context");
+        e.type_str("hello dkssud ");
+        assert_eq!(e.full(), format!("{prefix}hello 안녕 "));
+    }
+
+    #[test]
+    fn clipped_key_preserves_word_reading_cycle() {
+        let (mut e, prefix) = with_prefix("reading-cycle");
+        e.type_str("hello");
+        e.press(CYCLE, '\0');
+        e.press(PRINTABLE, ' ');
+        assert_eq!(e.full(), format!("{prefix}ㅗ디ㅣㅐ "));
+    }
+
+    #[test]
+    fn clipped_cycle_mode_commits_the_word_in_progress() {
+        let (mut e, prefix) = with_prefix("mode");
+        e.type_str("dkssud");
+        let reply = e.cycle_mode();
+        assert!(reply.contains("\u{1}I안녕"), "{reply}");
+        assert_eq!(e.ime.mode(), MODE_KOREAN);
+        assert_eq!(e.full(), format!("{prefix}안녕"));
+        assert_eq!(e.composing, 0);
+    }
+
+    #[test]
+    fn clipped_choose_reading_changes_the_word_in_progress() {
+        let (mut e, prefix) = with_prefix("choose");
+        e.type_str("hello");
+        let reply = e.choose_reading(1);
+        assert!(reply.starts_with('1'), "{reply}");
+        e.press(PRINTABLE, ' ');
+        assert_eq!(e.full(), format!("{prefix}ㅗ디ㅣㅐ "));
+    }
 }

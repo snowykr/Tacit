@@ -9,6 +9,36 @@ Korean version: [CHANGELOG.md](CHANGELOG.md).
 
 ## [Unreleased]
 
+The macOS reconversion changes below remain development work, not a verified Discord fix. Discord's Space → Backspace/Left → Shift+Space paths remain unresolved in real-host testing; synchronous AX capture can fail despite permission. See [the troubleshooting limitations](docs/en/troubleshooting.md).
+
+### Added
+
+- Optional Accessibility (AX) reads for macOS local correction. The original field/process and IMK range, text and caret must first agree; subsequent mismatches are refused rather than falling back to stale IMK data. It neither reads full documents nor writes through AX; word replacement remains an IMK ranged insertion. Accessibility permission is required for the input-method process itself, without automatic permission prompts or changes to host accessibility settings.
+
+- Explicit reading-cycle shortcuts: Shift+Space on macOS and Ctrl+Shift+Space on Windows. Existing macOS two-Shift gestures and Windows/Linux Shift+Esc remain available; Windows Japanese alternate-width Shift+Space is unchanged.
+- On macOS, hosts without total document extent can use Shift+Space for direct committed-word replacement when the owned word, left context and right delimiter can be verified exactly. Bounded asynchronous readback settles native commits without a manual one-second wait. This path does not reopen a marked composition and refuses terminal words without a delimiter or unverifiable ranges. Other input, focus and security changes cancel pending correction authority.
+- On macOS, re-read a recent unchanged whole English/Korean word typed through Tacit from an interior caret, even after more typing or navigation. Open with Esc where existing policy permits or hold left Shift ≥300ms and press right Shift. Each fresh right press immediately cycles while left stays held; release right between presses, then release left before Esc cancellation or Enter confirmation, preserving delimiters and following text. Support requires a public-IMK-contract client with exact document/range access; original inputs are retained transiently for at most 20 recent words, and unsupported clients keep ordinary typing.
+
+### Changed
+
+- macOS now cycles readings by holding left Shift for at least 300ms, then pressing right Shift, instead of Shift+Esc. Each fresh right press cycles immediately; release right before the next press while keeping left held, with no total hold limit. Left alone shows no HUD and does not itself read or edit the document; holding right does not repeat. An early right press does not cycle even if held past the threshold, but releasing it and pressing again after the threshold works within the same left hold. Left release only ends readiness, leaving an open word marked for plain Enter confirmation or Esc cancellation after release. Activation and interruptions require an observed all-modifiers-up baseline; right-first input, other keys/modifiers, context/focus/security changes and invalid event order/timestamps reset readiness. Recognition uses observed `flagsChanged` key codes and device-independent flags, not physical-key authentication against indistinguishable forged or incomplete streams; original Shift events still pass through. Shift+Esc settles composition and passes through to the app without cycling or cancelling reconversion. Plain Esc policy, historical reconversion's Esc cancel / Enter confirm behavior, and Windows/Linux Shift+Esc are unchanged. The gesture itself needs no new settings, Accessibility permission or global keyboard hooks; remappers or accessibility features that hide sided Shift events prevent recognition.
+
+### Fixed
+
+- macOS can retain the original owned input segment for Shift+Space correction after exactly observing Backspace remove its immediately trailing single ASCII space, even without total document extent. It never recreates a mark or guesses EOF; unrelated editing and uncertain receipts discard authority.
+- A recognized Shift+Space with no eligible target in an enabled macOS input field no longer falls through and inserts an accidental space. It is a no-op; paused or per-app-disabled input still passes the shortcut through.
+- On macOS, the held-left/right-Shift gesture now falls back to exact just-committed adjacent-word correction when total document extent is unavailable, as plain Esc already did. Historical document/range validation and app Escape policy remain intact; this does not claim to fix duplicate Shift-event delivery or arbitrary historical reconversion.
+- Preserve verified macOS reconversion across repeated trailing-separator Backspaces, and retain a shortened word only when its original case-preserving key prefix is uniquely proven by exact before/after receipts. Ambiguous edits remain refused; stale deletion acknowledgements no longer destroy a newer pending receipt. Idle Esc no longer discards ordinary adjacent conversion on the specific unavailable historical-extent refusal.
+- Fixed losing the newest committed macOS word when the caret moves into it immediately after Space, before delayed delimiter acknowledgement. The already-verified word and exact delimiter are revalidated without fabricating a caret; initial insertions, immediate flips, ownership and security remain guarded.
+- macOS recent-word reconversion now accepts the exact end of an acknowledged, unchanged Tacit-owned word, before its delimiter or at document end, including one-letter words. Word starts, selections and unacknowledged captures remain ineligible; provenance, native validation and correction learning rules are unchanged.
+- Fixed the first macOS Shift reading-cycle gesture being blocked after navigation carrying Function/NumericPad event metadata. Navigation preserves an already observed idle baseline without rearming active or interrupted gestures; the 300ms threshold and modifier/security guards remain unchanged.
+- Fixed the first Shift reading-cycle gesture being ignored on an earlier macOS word after mouse movement settles the trailing composition. The already observed all-modifiers-up baseline is retained, preserving delimiters and following text.
+- macOS now preserves recent-word history through navigation with intrinsic Function/NumericPad event flags. Command/Control/Option shortcuts and Fn+letter still invalidate history.
+- macOS keeps keys received during input-session initialization with the host until its policy is ready, avoiding partial native/engine composition state.
+- macOS now preserves newer same-field composition when document reads for word capture, ordinary input context or historical reconversion reenter input handling.
+- Fixed macOS recent-word reconversion losing cancellation/cycling when the IMK proxy reports an offset range despite a correctly placed host mark. Tacit uses its owned range and exact document validation, retaining the [support requirements and limits](docs/en/troubleshooting.md#q-why-wont-an-earlier-macos-word-reopen-or-why-did-its-history-disappear).
+- macOS composition now uses explicit underline attributes so IMK preserves the requested end caret instead of selecting the whole word.
+
 ## [0.10.11] - 2026-12-06
 
 ### Fixed
