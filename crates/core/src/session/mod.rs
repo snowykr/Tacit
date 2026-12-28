@@ -569,6 +569,8 @@ impl InputSession {
         #[cfg(feature = "japanese")]
         {
             self.ja.added_n_marker = false;
+            let len = self.word.keys().len();
+            self.word.n_boundaries.retain(|&end| end <= len);
         }
         if self.word.is_empty() {
             // The owned suffix is gone, but its preceding digit is still in the app.
@@ -760,7 +762,7 @@ impl InputSession {
             self.commit(client);
             return false;
         }
-        self.show_kana_forms(katakana, None, None, client);
+        self.show_kana_forms(katakana, None, client);
         true
     }
 
@@ -780,6 +782,7 @@ impl InputSession {
         self.close_flip_window();
         #[cfg(feature = "japanese")]
         if let Some(conversion) = self.ja.conversion.take() {
+            self.record_conversion(&conversion);
             let display = conversion.display();
             client.insert_text(&display, None);
             self.note_brackets(&display);

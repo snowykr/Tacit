@@ -380,8 +380,9 @@ impl App {
         if path == "/api/learning" {
             let query = match body.get("query") {
                 None => "",
-                Some(Value::String(query)) if query.chars().count() <= 200 => query.as_str(),
-                _ => return fail(400, "query must be a string of at most 200 characters"),
+                // Long spellings use exact lookup only; MAX_BODY bounds the request.
+                Some(Value::String(query)) => query.as_str(),
+                _ => return fail(400, "query must be a string"),
             };
             let page = match body.get("page") {
                 None => 0,
@@ -862,9 +863,26 @@ mod tests {
     fn learning_search_validates_pagination_before_any_change() {
         let f = fixture("app-learning-pages");
         let app = app(&f);
+        let long = "a".repeat(201);
+        let mut store = tacit_core::decide::learning::Store::default();
+        store
+            .once
+            .insert(long.clone(), tacit_core::Language::Japanese);
+        store
+            .learned
+            .insert(format!("{long}b"), tacit_core::Language::English);
+        tacit_core::store::persist(&f.env.settings.with_file_name("lexicon.json"), &store).unwrap();
+        let result = app.handle(&req(
+            "POST",
+            "/api/learning",
+            Some(json!({"action":"list", "query":long})),
+        ));
+        assert_eq!(result.status, 200);
+        assert_eq!(json_of(&result)["pendingMatch"]["keys"], long);
+        assert_eq!(json_of(&result)["filteredCount"], 0);
         for body in [
             json!({"action": "list", "query": 42}),
-            json!({"action": "list", "query": "a".repeat(201)}),
+            json!({"action": "list", "query": ["a"]}),
             json!({"action": "list", "page": -1}),
             json!({"action": "forgetAll", "page": 1.5}),
             json!({"action": "list", "page": 1_000_001}),

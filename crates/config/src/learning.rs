@@ -43,9 +43,23 @@ pub fn page(
     let store: Store = load_or_quarantine(Some(&lexicon_path(env)));
     let history = History::new(Some(history_path(env)));
     // a–z whatever the case; `out` is what the word turns into (none when its pack is not here)
-    let mut words: Vec<_> = store.learned.iter().collect();
+    let mut words: Vec<_> = if query.chars().count() > 200 {
+        store
+            .learned
+            .get_key_value(query.trim())
+            .into_iter()
+            .collect()
+    } else {
+        store.learned.iter().collect()
+    };
     words.sort_by_cached_key(|(keys, _)| (keys.to_lowercase(), keys.to_string()));
-    let query = query.trim().to_lowercase();
+    // Pending corrections can include unintended input. Never list them by default
+    // or on a partial search; expose only a spelling the user supplied verbatim.
+    let keys = query.trim();
+    let pending_match = store.once.get(keys).filter(|_| !keys.is_empty() && !store.learned.contains_key(keys)).map(|language| {
+        json!({ "keys": keys, "language": language.id(), "out": render(keys, *language) })
+    });
+    let query = keys.to_lowercase();
     let words: Vec<_> = words
         .into_iter()
         .filter(|(keys, _)| keys.to_lowercase().contains(&query))
@@ -68,6 +82,7 @@ pub fn page(
         "page": page,
         "pages": pages,
         "pendingCount": store.once.len(),
+        "pendingMatch": pending_match,
         "historyWords": history.word_count(),
         "historySuggestible": history.suggestible_count(),
         "suggestAfter": SUGGEST_AFTER,
@@ -141,6 +156,33 @@ mod tests {
         assert_eq!(empty["page"], 0);
         assert_eq!(empty["pages"], 1);
         assert_eq!(empty["filteredCount"], 0);
+    }
+
+    #[test]
+    fn an_exact_search_can_forget_one_pending_correction() {
+        let f = fixture("pending-search");
+        let mut store = Store::default();
+        store.learned.insert("mo-do".into(), Language::Japanese);
+        store.once.insert("go-On".into(), Language::Japanese);
+        store.once.insert("go-Only".into(), Language::English);
+        persist(&lexicon_path(&f.env), &store).unwrap();
+        for query in ["", "go-", "go-on"] {
+            assert!(page(&f.env, plain, query, 0)["pendingMatch"].is_null());
+        }
+        let hit = page(&f.env, plain, "go-On", 0);
+        assert_eq!(hit["pendingMatch"]["keys"], "go-On");
+        assert_eq!(hit["pendingMatch"]["language"], "ja");
+        assert_eq!(hit["filteredCount"], 0);
+        change(
+            &f.env,
+            &json!({"action":"forget", "keys":hit["pendingMatch"]["keys"]}),
+        )
+        .unwrap();
+        store.once.remove("go-On");
+        assert_eq!(
+            load_or_quarantine::<Store>(Some(&lexicon_path(&f.env))),
+            store
+        );
     }
 
     #[test]

@@ -287,6 +287,15 @@ impl LearningEngine {
 
 impl DecisionEngine for LearningEngine {
     fn decide(&self, keys: &str, context: &DecisionContext) -> Decision {
+        self.decide_in_session(keys, context, false)
+    }
+
+    fn decide_in_session(
+        &self,
+        keys: &str,
+        context: &DecisionContext,
+        english_hyphen: bool,
+    ) -> Decision {
         let learned = self
             .lock()
             .store
@@ -329,7 +338,10 @@ impl DecisionEngine for LearningEngine {
                 runner_up: None,
             };
         }
-        self.by_shape(keys, self.base.decide(keys, context))
+        self.by_shape(
+            keys,
+            self.base.decide_in_session(keys, context, english_hyphen),
+        )
     }
 
     fn render(&self, keys: &str, language: Language) -> String {
