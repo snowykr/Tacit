@@ -1427,6 +1427,28 @@ fn hyphen_candidate_cancel_keeps_the_original_correction_baseline() {
 }
 
 #[test]
+fn hyphen_full_width_digit_conversion_does_not_learn_on_cancel() {
+    let languages = Languages::from_ids(&["en", "ja"]).unwrap();
+    for (script, expected, taught) in [
+        ("to-do⎋1 ⎋⎋⏎", "to-do1", None),
+        ("to-Don⎋ ⎋⏎", "とーどん", Some("to-Don")),
+    ] {
+        let engine = make_engine(Some(correction_store("hyphen-edits")), &languages);
+        let mut r = persistent_ja_rig(engine.clone());
+        r.session.set_full_width_digits(true);
+        r.type_(script);
+        assert_eq!(r.text(), expected);
+        assert_eq!(
+            engine.pending(),
+            taught
+                .into_iter()
+                .map(|keys| (keys.to_owned(), Language::Japanese))
+                .collect()
+        );
+    }
+}
+
+#[test]
 fn hyphen_conversion_restores_exact_keys_for_final_n() {
     for suffix in ["⏎", " ⏎", "a", "⎋⏎", "1", "⎋1"] {
         let engine = make_engine(Some(correction_store("final-n")), &Languages::legacy(true));

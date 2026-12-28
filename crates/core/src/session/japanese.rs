@@ -298,12 +298,20 @@ impl InputSession {
         }
         let user_forced =
             self.word.forced() == Some(Language::Japanese) && self.word.forced_by_user();
-        let from_english = user_forced && self.switched_from_english_compound();
-        if user_forced && !from_english {
-            let keys = self.word.keys().to_owned();
+        // Edits such as a full-width digit clear the origin. Use the same fallback
+        // decision as Enter, and still defer an English correction until acceptance.
+        let from_english = if user_forced {
             let engine_choice = self.committed_language();
-            self.record(&keys, Language::Japanese, engine_choice);
-        }
+            if engine_choice == Language::English && self.word.keys().contains('-') {
+                true
+            } else {
+                let keys = self.word.keys().to_owned();
+                self.record(&keys, Language::Japanese, engine_choice);
+                false
+            }
+        } else {
+            false
+        };
         let candidates = self.conversion_candidates(&kana);
         let live = if self.is_live() {
             self.live_candidate(&kana)
