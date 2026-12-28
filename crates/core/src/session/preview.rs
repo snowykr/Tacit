@@ -54,9 +54,8 @@ impl InputSession {
             before_digit: self.word_before_digit,
         };
         let keys = self.word.keys();
-        let mut d = self
-            .engine
-            .decide_in_session(keys, &ctx, self.protects_english_hyphen(keys));
+        let protect = self.protects_english_hyphen(keys);
+        let mut d = self.engine.decide_in_session(keys, &ctx, protect);
         // A completed Korean ending on a known English stem must be visible before confirmation.
         if partial
             && d.language == Language::English
@@ -64,12 +63,13 @@ impl InputSession {
             && MixedWord::split(self.word.keys())
                 .is_some_and(|mixed| EnglishModel::shared().is_known_word(&mixed.english))
         {
-            let finished = self.engine.decide(
-                self.word.keys(),
+            let finished = self.engine.decide_in_session(
+                keys,
                 &DecisionContext {
                     partial: false,
                     ..ctx
                 },
+                protect,
             );
             if finished.language == Language::Mixed {
                 d = finished;
