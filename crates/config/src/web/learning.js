@@ -125,10 +125,12 @@ function taughtWords() {
       value: learning.query,
       placeholder: "입력 키로 전체 학습 단어 검색",
       "aria-label": "가르친 단어 검색",
-      maxlength: "200",
       disabled: busy,
       oninput: (e) => {
         learning.query = e.target.value;
+        if (pending && learning.query.trim() !== pending.keys) {
+          box.querySelector("[data-pending]")?.remove();
+        }
         learning.page = 0;
         ++learning.request;
         clearTimeout(learningTimer);
@@ -155,7 +157,7 @@ function taughtWords() {
   const wordRow = (w, waiting) =>
     h(
       "li",
-      {},
+      waiting ? { "data-pending": "true" } : {},
       h("code", {}, w.keys),
       h(
         "span",
@@ -169,7 +171,10 @@ function taughtWords() {
           type: "button",
           disabled: busy,
           "aria-label": w.keys + " 잊기",
-          onclick: () => changeLearning({ action: "forget", keys: w.keys }, "잊었습니다"),
+          onclick: () => {
+            if (waiting && learning.query.trim() !== w.keys) return;
+            changeLearning({ action: "forget", keys: w.keys }, "잊었습니다");
+          },
         },
         "삭제",
       ),

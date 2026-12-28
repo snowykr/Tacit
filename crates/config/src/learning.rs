@@ -43,7 +43,15 @@ pub fn page(
     let store: Store = load_or_quarantine(Some(&lexicon_path(env)));
     let history = History::new(Some(history_path(env)));
     // a–z whatever the case; `out` is what the word turns into (none when its pack is not here)
-    let mut words: Vec<_> = store.learned.iter().collect();
+    let mut words: Vec<_> = if query.chars().count() > 200 {
+        store
+            .learned
+            .get_key_value(query.trim())
+            .into_iter()
+            .collect()
+    } else {
+        store.learned.iter().collect()
+    };
     words.sort_by_cached_key(|(keys, _)| (keys.to_lowercase(), keys.to_string()));
     // Pending corrections can include unintended input. Never list them by default
     // or on a partial search; expose only a spelling the user supplied verbatim.
