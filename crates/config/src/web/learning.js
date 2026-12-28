@@ -140,8 +140,45 @@ function taughtWords() {
       { class: "note" },
       `같은 교정(Esc)을 ${d.suggestAfter}번 하면 그 단어를 배웁니다. 여기서 지우면 다시 입력기가 스스로 판단합니다.`,
     ),
+    h(
+      "p",
+      { class: "note" },
+      "한 번 교정한 단어는 전체 목록에 나오지 않습니다. 잊으려면 입력 키를 정확히 검색하세요.",
+    ),
   );
-  if (!d.learned.length) {
+  const pending =
+    d.pendingMatch &&
+    learning.query.trim() === d.pendingMatch.keys &&
+    !d.learned.some((w) => w.keys === d.pendingMatch.keys)
+      ? d.pendingMatch
+      : null;
+  const wordRow = (w, waiting) =>
+    h(
+      "li",
+      {},
+      h("code", {}, w.keys),
+      h(
+        "span",
+        {},
+        "→ " + (w.out || langName(w.language)) + (waiting ? " · 한 번 교정한 단어" : ""),
+      ),
+      h(
+        "button",
+        {
+          class: "btn quiet",
+          type: "button",
+          disabled: busy,
+          "aria-label": w.keys + " 잊기",
+          onclick: () => changeLearning({ action: "forget", keys: w.keys }, "잊었습니다"),
+        },
+        "삭제",
+      ),
+    );
+  const rows = [
+    ...d.learned.map((w) => wordRow(w, false)),
+    ...(pending ? [wordRow(pending, true)] : []),
+  ];
+  if (!rows.length) {
     box.append(
       h(
         "p",
@@ -154,31 +191,7 @@ function taughtWords() {
       ),
     );
   } else {
-    box.append(
-      h(
-        "ul",
-        { class: "taught" },
-        ...d.learned.map((w) =>
-          h(
-            "li",
-            {},
-            h("code", {}, w.keys),
-            h("span", {}, "→ " + (w.out || langName(w.language))),
-            h(
-              "button",
-              {
-                class: "btn quiet",
-                type: "button",
-                disabled: busy,
-                "aria-label": w.keys + " 잊기",
-                onclick: () => changeLearning({ action: "forget", keys: w.keys }, "잊었습니다"),
-              },
-              "삭제",
-            ),
-          ),
-        ),
-      ),
-    );
+    box.append(h("ul", { class: "taught" }, ...rows));
     if (d.pages > 1)
       box.append(
         h(
