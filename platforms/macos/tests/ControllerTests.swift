@@ -3137,6 +3137,15 @@ struct ControllerTests {
             client.typeText("")
             client.setSelection(NSRange(location: caret - 1, length: 0))
         }
+        do {
+            let (client, controller, reader) = axFixture(prefix: "\u{feff}")
+            removeLeadingMarker(client)
+            reader.available = false
+            let marks = client.setMarkedTextCallCount
+            precondition(press("d", keyCode: 0, controller: controller, client: client))
+            precondition(client.setMarkedTextCallCount == marks + 1 && client.documentText.hasPrefix("한글 "),
+                         "AX refusal after marker retirement must preserve the next key")
+        }
         for action in ["cycle", "left", "delete", "stale-delete"] {
             let (client, controller) = localFixture(prefix: "\u{feff}")
             removeLeadingMarker(client) // Observed host normalization after Space, not an IME edit.
@@ -3965,6 +3974,23 @@ struct ControllerTests {
     }
 
     private static func testSegmentNestedReceipt() {
+        do {
+            let (client, controller) = localFixture()
+            precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
+            hostBackspace(client)
+            controller.drainReconversionTimers()
+            client.setInsertTextCallback {
+                precondition(!press("x", keyCode: 0, controller: controller, client: client),
+                             "nested segment input must go to the host")
+                client.typeText("x")
+            }
+            precondition(explicitCycle(client, controller))
+            client.setInsertTextCallback(nil)
+            precondition(client.documentText == "gksrmfx")
+            let marks = client.setMarkedTextCallCount
+            precondition(press("d", keyCode: 0, controller: controller, client: client))
+            precondition(client.setMarkedTextCallCount == marks + 1)
+        }
         let (client, controller) = localFixture()
         precondition(!press("\u{7f}", keyCode: 51, controller: controller, client: client))
         hostBackspace(client)

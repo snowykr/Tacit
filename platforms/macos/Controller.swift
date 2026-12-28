@@ -411,6 +411,12 @@ class TacitController: IMKInputController {
             // An enabled explicit command is reserved even when no conversion is possible.
             return true
         }
+        // A segment can also own a synchronous write. Forward nested input
+        // before segment invalidation clears the write's applying flag.
+        if applying && localEdit != nil {
+            invalidateHistory()
+            return false
+        }
         if pendingDelimiter != nil || ownedSegment {
             // In particular a second Backspace deletes a real word character. It cannot
             // inherit the first deletion's segment authority or queue another native edit.
@@ -419,7 +425,10 @@ class TacitController: IMKInputController {
         let plainBackspace = event.keyCode == 51 && !event.isARepeat &&
             event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
         if plainBackspace, !applying, composition.markedText == nil, !historicalOpen {
-            if retireLeadingMarker(input, token) == .interrupted { return false }
+            switch retireLeadingMarker(input, token) {
+            case .refused, .interrupted: return false
+            case .unchanged, .retired: break
+            }
             if !bindCommittedField(input, token) { return false }
             if prepareDelimiter(input, token) { return false }
         }
@@ -987,7 +996,7 @@ class TacitController: IMKInputController {
         return observed.withOwnedMark(owned.range)
     }
 
-    private enum MarkerRetirement { case unchanged, retired, interrupted }
+    private enum MarkerRetirement { case unchanged, retired, refused, interrupted }
 
     /// Some rich-text clients remove their observed leading U+FEFF after host Space.
     /// This is a distinct pending-capture receipt, never a search or general rebase.
@@ -1051,7 +1060,11 @@ class TacitController: IMKInputController {
             }
             field.wordRange = NSRange(location: 0, length: proof.range.length)
             capturedField = field
-            guard bindCommittedField(input, token, acceptPending: false) else { return .interrupted }
+            switch bindingOutcome(input, token, acceptPending: false) {
+            case .ready: break
+            case .refused: return .refused
+            case .interrupted: return .interrupted
+            }
         }
         return .retired
     }
@@ -1059,7 +1072,13 @@ class TacitController: IMKInputController {
     /// No length query on capture: the core supplies the exact word/boundary range.
     /// False stops a superseded caller without discarding its newer same-owner operation.
     private func acknowledgeCapture(_ input: IMKTextInput, boundary: Bool, token: Session) -> Bool {
-        if boundary, retireLeadingMarker(input, token) == .interrupted { return false }
+        if boundary {
+            switch retireLeadingMarker(input, token) {
+            case .retired, .refused: return true
+            case .interrupted: return false
+            case .unchanged: break
+            }
+        }
         let revision = dispatchRevision
         let history = historyRevision
         let field = capturedField
@@ -1394,7 +1413,7 @@ class TacitController: IMKInputController {
         // Timers retain their original ticket; use the same ticket's updated bound source.
         let pending = active
         switch retireLeadingMarker(input, token, pending: pending) {
-        case .interrupted: return
+        case .interrupted, .refused: return
         case .retired:
             let execute = queuedExplicitCycle
             queuedExplicitCycle = false
