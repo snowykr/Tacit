@@ -115,6 +115,54 @@ public final class CursorSmoke {
         }
     }
 
+    private static void checkSelectionAndFallback(Context context, String dir) throws Exception {
+        long handle = Native.nativeCreate(dir);
+        if (handle == 0) throw new AssertionError("nativeCreate returned null");
+        try {
+            Native.nativeActivate(handle, "cursor-smoke");
+            String prefix = repeat("가", 58);
+            Editable text = new SpannableStringBuilder(prefix + "tail");
+            Selection.setSelection(text, prefix.length());
+            BaseInputConnection ic = editable(context, text);
+            Service service = open(handle, ic);
+            type(service, "hello ");
+            ic.setSelection(64, 68);
+            KeyEvent cycle = new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_ESCAPE, 0, KeyEvent.META_SHIFT_ON);
+            java.lang.reflect.Method send = TacitIme.class.getDeclaredMethod("send", InputConnection.class,
+                    int.class, int.class, int.class, boolean.class);
+            send.setAccessible(true);
+            if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)) {
+                throw new AssertionError("selected range must not be cycled");
+            }
+            if (!text.toString().equals(prefix + "hello tail") || Selection.getSelectionStart(text) != 64
+                    || Selection.getSelectionEnd(text) != 68) throw new AssertionError("selected text replaced: " + text);
+
+            Native.nativeActivate(handle, "cursor-smoke");
+            text.clear();
+            Selection.setSelection(text, 0);
+            ic = Limited.create(context, text, 32);
+            service = open(handle, ic);
+            service.onUpdateSelection(0, 0, 0, 0, -1, -1);
+            type(service, "hello ");
+            service.onUpdateSelection(0, 0, 6, 6, -1, -1);
+            service.onKeyDown(KeyEvent.KEYCODE_ESCAPE, cycle);
+            if (!text.toString().equals("ㅗ디ㅣㅐ ")) throw new AssertionError("legacy cycle: " + text);
+
+            Native.nativeActivate(handle, "cursor-smoke");
+            text.clear();
+            Selection.setSelection(text, 0);
+            service = open(handle, ic);
+            type(service, "hellohello");
+            ic.finishComposingText();
+            ic.setSelection(5, 5);
+            send.invoke(service, ic, Native.PRINTABLE, (int) ' ', KeyEvent.KEYCODE_SPACE, true);
+            if (!text.toString().equals("hello hello")) throw new AssertionError("restored stale suffix: " + text);
+        } finally {
+            Native.nativeDestroy(handle);
+        }
+    }
+
     private static void checkLimited(Context context, String dir) throws Exception {
         long handle = Native.nativeCreate(dir);
         if (handle == 0) throw new AssertionError("nativeCreate returned null");
@@ -203,6 +251,7 @@ public final class CursorSmoke {
         check(context, args[0], repeat("메모 ", 24), "dkssud", 0, 0, false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             checkWindowEnd(context, args[0]);
+            checkSelectionAndFallback(context, args[0]);
             checkLimited(context, args[0]);
             checkLongComposition(context, args[0]);
         }

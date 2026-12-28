@@ -33,26 +33,6 @@ fn text(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(String::from).unwrap_or_default()
 }
 
-/// Some editors cap even an explicitly enlarged request. Only extend a nonempty
-/// suffix of the current owned mark, never a mismatched or empty document read.
-fn with_context(
-    ime: &mut Ime,
-    before: &str,
-    start: jint,
-    f: impl FnOnce(&mut Ime, &str, Option<usize>) -> String,
-) -> String {
-    let origin = before_start(start);
-    let mark = ime.composing_text();
-    if !before.is_empty() && before.len() < mark.len() && mark.ends_with(before) {
-        let missing = mark[..mark.len() - before.len()].encode_utf16().count();
-        if origin.is_none_or(|start| start >= missing) {
-            let owned = mark.to_owned();
-            return f(ime, &owned, origin.map(|start| start - missing));
-        }
-    }
-    f(ime, before, origin)
-}
-
 /// Runs `f` on the instance behind `handle`; a panic must not unwind into the JVM.
 fn with<R>(handle: jlong, fallback: R, f: impl FnOnce(&mut Ime) -> R) -> R {
     // SAFETY: `handle` comes from `nativeCreate` and is used until `nativeDestroy`.
@@ -75,21 +55,15 @@ fn before_start(start: jint) -> Option<usize> {
 }
 
 fn service_key(ime: &mut Ime, kind: jint, ch: char, before: &str, start: jint) -> String {
-    with_context(ime, before, start, |ime, before, start| {
-        ime.key(kind, ch, Some(before), start)
-    })
+    ime.key(kind, ch, Some(before), before_start(start))
 }
 
 fn service_cycle_mode(ime: &mut Ime, before: &str, start: jint) -> String {
-    with_context(ime, before, start, |ime, before, start| {
-        ime.cycle_mode(Some(before), start)
-    })
+    ime.cycle_mode(Some(before), before_start(start))
 }
 
 fn service_choose_reading(ime: &mut Ime, index: jint, before: &str, start: jint) -> String {
-    with_context(ime, before, start, |ime, before, start| {
-        ime.choose_reading(index.max(0) as usize, Some(before), start)
-    })
+    ime.choose_reading(index.max(0) as usize, Some(before), before_start(start))
 }
 
 #[no_mangle]
@@ -354,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn long_composition_grows_the_window_and_survives_a_short_suffix() {
+    fn long_composition_grows_the_window() {
         let word = "hello".repeat(13);
         assert_eq!(word.encode_utf16().count(), 65);
         let mut e = Editor::new("long");
@@ -362,12 +336,16 @@ mod tests {
         assert_eq!(e.composing, 65);
         e.press(PRINTABLE, ' ');
         assert_eq!(e.full(), format!("{word} "));
+    }
 
-        let mut e = Editor::limited("long-short", 32);
-        e.type_str(&word);
-        assert_eq!(e.composing, 65);
+    #[test]
+    fn shorter_matching_suffix_does_not_restore_a_detached_word() {
+        let mut e = Editor::limited("detached", 32);
+        e.type_str("hellohello");
+        e.composing = 0;
+        e.text.truncate(5);
         e.press(PRINTABLE, ' ');
-        assert_eq!(e.full(), format!("{word} "));
+        assert_eq!(e.full(), "hello ");
     }
 
     #[test]

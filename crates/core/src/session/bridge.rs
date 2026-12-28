@@ -370,11 +370,6 @@ impl Ime {
         self.session.paused()
     }
 
-    /// The current owned mark, for adapters whose editor can clip the mark itself.
-    pub fn composing_text(&self) -> &str {
-        &self.composing
-    }
-
     pub fn is_converting(&self) -> bool {
         self.session.is_converting()
     }

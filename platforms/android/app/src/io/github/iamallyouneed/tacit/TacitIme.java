@@ -50,6 +50,8 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     private boolean active;
     /** UTF-16 length of the composition Rust owns, so the editor request can include all of it. */
     private int composingLength;
+    // Older editors supply absolute selection updates separately from the text window.
+    private int caret = -1;
     /** Keys whose down event was consumed: their up event is too. */
     private final Set<Integer> swallowed = new HashSet<>();
 
@@ -196,6 +198,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
         active = ime != 0 && isTextField(info);
+        caret = active && info.initialSelStart == info.initialSelEnd ? info.initialSelStart : -1;
         composingLength = 0;
         swallowed.clear();
         closePanels();
@@ -237,6 +240,7 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
                 candidatesStart, candidatesEnd);
+        caret = newSelStart == newSelEnd ? newSelStart : -1;
         if (!active || composingLength == 0) return;
         if (newSelStart == candidatesEnd && newSelEnd == candidatesEnd) return;
         // A moved caret must detach both the editor's composing span and Rust's old word.
@@ -729,20 +733,31 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             int end = around.getSelectionEnd();
             if (text == null || offset < 0 || start < 0 || end < 0
                     || start > text.length() || end > text.length()) return null;
-            int caret = Math.min(start, end);
-            return new Before(text.subSequence(0, caret).toString(), offset);
+            // The bridge mirrors a collapsed caret only. Never authorize replacement
+            // of the preceding word while there is a selection to its right.
+            return new Before(text.subSequence(0, Math.min(start, end)).toString(), start == end ? offset : -1);
         }
     }
 
     /** What the editor holds before the caret, and its absolute start when the editor reports it. */
     private Before before(InputConnection ic) {
         int request = Math.max(BEFORE_CARET, composingLength);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Before surrounding = Surrounding.before(ic, request);
-            if (surrounding != null) return surrounding;
+        Before window = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? Surrounding.before(ic, request) : null;
+        if (window == null) {
+            CharSequence text = ic.getTextBeforeCursor(request, 0);
+            String suffix = text == null ? "" : text.toString();
+            int origin = text != null && caret >= suffix.length() && TextUtils.isEmpty(ic.getSelectedText(0))
+                    ? caret - suffix.length() : -1;
+            window = new Before(suffix, origin);
         }
-        CharSequence text = ic.getTextBeforeCursor(request, 0);
-        return new Before(text == null ? "" : text.toString(), -1);
+        if (window.text.length() < composingLength) {
+            // A shortened mark and a moved caret can look exactly like a clipped suffix.
+            // Keep the host text, but never reconstruct a word at an unverified location.
+            ic.finishComposingText();
+            Native.nativeReset(ime);
+            composingLength = 0;
+        }
+        return window;
     }
 
     private String keyReply(InputConnection ic, int kind, int ch) {
@@ -781,7 +796,9 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
         switch (kind) {
             case Native.LETTER:
             case Native.PRINTABLE:
-                ic.commitText(new String(Character.toChars(ch)), 1);
+                String typed = new String(Character.toChars(ch));
+                if (ic.commitText(typed, 1) && caret >= 0) caret += typed.length();
+                else caret = -1;
                 break;
             case Native.ENTER:
                 enter(ic);
@@ -815,15 +832,22 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
                 String rest = parts[i].substring(1);
                 switch (parts[i].charAt(0)) {
                     case 'M':
+                        if (caret >= composingLength) caret += rest.length() - composingLength;
+                        else caret = -1;
                         composingLength = rest.length();
-                        ic.setComposingText(rest, 1);
+                        if (!ic.setComposingText(rest, 1)) caret = -1;
                         break;
                     case 'I':
+                        if (caret >= composingLength) caret += rest.length() - composingLength;
+                        else caret = -1;
                         composingLength = 0;
-                        ic.commitText(rest, 1);
+                        if (!ic.commitText(rest, 1)) caret = -1;
                         break;
                     case 'B':
-                        ic.deleteSurroundingText(Integer.parseInt(rest), 0);
+                        int count = Integer.parseInt(rest);
+                        if (caret >= count) caret -= count;
+                        else caret = -1;
+                        if (!ic.deleteSurroundingText(count, 0)) caret = -1;
                         break;
                     default:
                         break;
