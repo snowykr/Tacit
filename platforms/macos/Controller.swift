@@ -469,7 +469,18 @@ class TacitController: IMKInputController {
             return false
         }
         if applying { return true }
-        if boundaryPending, !acknowledgeCapture(input, boundary: true, token: token) { return current(token) }
+        if boundaryPending {
+            // No ordinary key has been dispatched yet. A superseded receipt
+            // must not consume it or authorize a write over a foreign mark.
+            let binding = capturedField != nil
+            guard acknowledgeCapture(input, boundary: true, token: token), current(token) else { return false }
+            if binding {
+                let revision = dispatchRevision
+                let mark = input.markedRange()
+                guard current(token), dispatchRevision == revision else { return false }
+                guard RecentRange.isAbsentMark(mark) else { invalidateHistory(); return false }
+            }
+        }
         guard current(token) else { return false }
         var scalar: UInt32 = 0
         var kind = Kind.other
@@ -1368,15 +1379,15 @@ class TacitController: IMKInputController {
             }
         }
         guard uninterrupted() else { return nil }
+        let afterAccess = hasAccess(input, token)
+        guard uninterrupted() else { return nil }
+        guard afterAccess == true else { onInvalid?(); return nil }
         let after = sourceSelection(input, token, source: source)
         guard uninterrupted() else { return nil }
         guard after == selected else { onInvalid?(); return nil }
         let afterMark = input.markedRange()
         guard uninterrupted() else { return nil }
         guard RecentRange.isAbsentMark(afterMark) else { onInvalid?(); return nil }
-        let afterAccess = hasAccess(input, token)
-        guard uninterrupted() else { return nil }
-        guard afterAccess == true else { onInvalid?(); return nil }
         guard case .ax(let bound) = source else { return observation }
         // Native getters can reenter and change AX focus or text without changing
         // our dispatch revision. No native callback follows this final AX check.

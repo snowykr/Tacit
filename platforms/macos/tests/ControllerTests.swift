@@ -3106,17 +3106,22 @@ struct ControllerTests {
     }
 
     private static func testLocalFinalStringExternalMark() {
+        // Second local observation: string and all three follow-up getters.
+        for read in 23...26 { checkExternalMark(at: read) }
+    }
+
+    private static func checkExternalMark(at read: Int) {
         let (client, controller) = localFixture()
         precondition(client.documentText == "한글 " && client.nativeSelection == NSRange(location: 3, length: 0))
         let marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
         var injected = false
-        onRead(client, number: 20) {
+        onRead(client, number: read) {
             injected = true
             client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
                                  replacementRange: NSRange(location: 0, length: 2))
         }
         _ = explicitCycle(client, controller)
-        precondition(injected, "fixture must reach the final string lookup of the second local observation")
+        precondition(injected, "fixture must reach local observation getter \(read)")
         precondition(client.documentText == "한글 ",
                      "an external composition created during the final read must not be replaced")
         expectRange(client.nativeMarkedRange, NSRange(location: 0, length: 2),
@@ -3145,6 +3150,16 @@ struct ControllerTests {
             precondition(press("d", keyCode: 0, controller: controller, client: client))
             precondition(client.setMarkedTextCallCount == marks + 1 && client.documentText.hasPrefix("한글 "),
                          "AX refusal after marker retirement must preserve the next key")
+        }
+        do {
+            let (client, controller) = localFixture(prefix: "\u{feff}")
+            client.setSelection(NSRange(location: 0, length: 4))
+            client.typeText("가글 ")
+            let marks = client.setMarkedTextCallCount
+            let handled = press("d", keyCode: 0, controller: controller, client: client)
+            precondition(!handled || client.setMarkedTextCallCount == marks + 1,
+                         "a conflicting marker receipt must not swallow input")
+            precondition(client.documentText.hasPrefix("가글 "))
         }
         for action in ["cycle", "left", "delete", "stale-delete"] {
             let (client, controller) = localFixture(prefix: "\u{feff}")
@@ -3504,6 +3519,16 @@ struct ControllerTests {
     }
 
     private static func testAXBindingRefusals() {
+        do {
+            let (client, controller, reader) = axFixture()
+            reader.readCallback = {
+                client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
+                                     replacementRange: NSRange(location: 0, length: 2))
+            }
+            precondition(!press("d", keyCode: 0, controller: controller, client: client),
+                         "external composition during binding owns the key")
+            precondition(client.documentText == "한글 " && client.nativeMarkedRange == NSRange(location: 0, length: 2))
+        }
         for failure in ["positive disagreement", "nil", "optional loses focus", "unknown suffix"] {
             let (client, controller, reader) = axFixture(suffix: "tail")
             let text = client.documentText, marks = client.setMarkedTextCallCount, inserts = client.insertTextCallCount
