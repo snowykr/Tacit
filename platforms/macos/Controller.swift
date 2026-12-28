@@ -1739,6 +1739,14 @@ class TacitController: IMKInputController {
         NSAttributedString(string: text, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
     }
 
+    /// Reject an unissued first mark, not the activation that owns the next word.
+    private func abandonBoundaryMark() -> Bool {
+        let bundle = nativeBundle
+        discard()
+        nativeBundle = bundle
+        return false
+    }
+
     /// Ordinary M/I/B stays separate: it is never a historical replacement fallback.
     private func run(_ reply: UnsafeMutablePointer<CChar>?, _ input: IMKTextInput, _ token: Session,
                      requireUnmarked: Bool = false) -> Bool {
@@ -1766,9 +1774,7 @@ class TacitController: IMKInputController {
                         let marked = input.markedRange()
                         guard current(token) else { return consumed }
                         if requireUnmarked, !RecentRange.isAbsentMark(marked) {
-                            // Core has started a new word, but no native mark belongs to it.
-                            discard(token)
-                            return false
+                            return abandonBoundaryMark()
                         }
                         start = InputTextContext(selected: selected, marked: marked).replacementStart
                         // Capture the ORIGINAL field before the first native mark. No text
@@ -1782,20 +1788,24 @@ class TacitController: IMKInputController {
                             let revision = dispatchRevision, history = historyRevision
                             let reader = captureCommittedTextReader(expectedBundle: bundle)
                             guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
-                            if let reader = reader {
+                            if reader != nil || requireUnmarked {
                                 let originalSelection = input.selectedRange()
                                 guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
                                 let originalMark = input.markedRange()
                                 guard current(token), dispatchRevision == revision, historyRevision == history else { return consumed }
                                 guard originalSelection == selected, RecentRange.isAbsentMark(originalMark) else {
                                     committedAuthorityRetired = true
-                                    discard(token); return !requireUnmarked && consumed
+                                    if requireUnmarked { return abandonBoundaryMark() }
+                                    discard(token); return consumed
                                 }
-                                capturedField = CapturedField(session: token, history: history, reader: reader,
-                                                              originalStart: start)
+                                if let reader = reader {
+                                    capturedField = CapturedField(session: token, history: history, reader: reader,
+                                                                  originalStart: start)
+                                }
                             }
                         }
                     } else {
+                        if requireUnmarked { return abandonBoundaryMark() }
                         start = nil
                         capturedField = nil
                         localReadSource = .native

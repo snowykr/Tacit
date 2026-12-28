@@ -3527,6 +3527,24 @@ struct ControllerTests {
     }
 
     private static func testAXBindingRefusals() {
+        for mode in ["foreign", "access", "nil reader"] {
+            let (client, controller) = localFixture()
+            let inject = {
+                client.setMarkedText("한글", selectionRange: NSRange(location: 2, length: 0),
+                                     replacementRange: NSRange(location: 0, length: 2))
+                if mode == "access" { client.setDocumentAccessSupported(false) }
+            }
+            if mode == "nil reader" { controller.captureReaderCallback = inject }
+            else { onRead(client, number: 13, inject) }
+            precondition(!press("d", keyCode: 0, controller: controller, client: client), mode)
+            precondition(client.documentText == "한글 " && client.nativeMarkedRange == NSRange(location: 0, length: 2))
+            client.setDocumentAccessSupported(true)
+            client.insertText("한글", replacementRange: NSRange(location: 0, length: 2))
+            client.setSelection(NSRange(location: 3, length: 0))
+            let count = controller.capturedReaderBundles.count
+            precondition(press("g", keyCode: 0, controller: controller, client: client))
+            precondition(controller.capturedReaderBundles.count == count + 1, "same-session AX recapture: \(mode)")
+        }
         // Boundary, ordinary context, then first marked-text operation.
         for read in [7, 9, 13, 15] {
             let (client, controller) = localFixture()
