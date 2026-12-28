@@ -10,6 +10,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.SurroundingText;
 
 /** Runs the service against Android's real composing-span and selection behavior. */
@@ -158,6 +160,29 @@ public final class CursorSmoke {
             ic.setSelection(5, 5);
             send.invoke(service, ic, Native.PRINTABLE, (int) ' ', KeyEvent.KEYCODE_SPACE, true);
             if (!text.toString().equals("hello hello")) throw new AssertionError("restored stale suffix: " + text);
+
+            Native.nativeActivate(handle, "cursor-smoke");
+            text.replace(0, text.length(), "hello ");
+            Selection.setSelection(text, 6);
+            service = open(handle, ic);
+            service.onUpdateSelection(0, 0, 6, 6, -1, -1);
+            type(service, "hello ");
+            ic.setSelection(6, 6);
+            if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)
+                    || !text.toString().equals("hello hello ")) throw new AssertionError("stale position: " + text);
+
+            Native.nativeActivate(handle, "cursor-smoke");
+            text.replace(0, text.length(), "tail");
+            Selection.setSelection(text, 0);
+            ic = editable(context, text);
+            service = open(handle, ic);
+            type(service, "hello");
+            ic.finishComposingText();
+            ic.setSelection(5, 9);
+            if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)
+                    || !text.toString().equals("hellotail") || Selection.getSelectionEnd(text) != 9) {
+                throw new AssertionError("active composition overwrote external selection: " + text);
+            }
         } finally {
             Native.nativeDestroy(handle);
         }
@@ -225,6 +250,12 @@ public final class CursorSmoke {
                 @Override public Editable getEditable() { return text; }
                 @Override public CharSequence getTextBeforeCursor(int length, int flags) {
                     return super.getTextBeforeCursor(Math.min(length, limit), flags);
+                }
+                @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+                    ExtractedText result = new ExtractedText();
+                    result.selectionStart = Selection.getSelectionStart(text);
+                    result.selectionEnd = Selection.getSelectionEnd(text);
+                    return result;
                 }
                 @Override public SurroundingText getSurroundingText(
                         int beforeLength, int afterLength, int flags) {

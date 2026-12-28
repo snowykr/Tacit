@@ -21,6 +21,8 @@ import android.view.View;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
@@ -716,9 +718,12 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
         final String text;
         final int start;
 
-        Before(String text, int start) {
+        final boolean selected;
+
+        Before(String text, int start, boolean selected) {
             this.text = text;
             this.start = start;
+            this.selected = selected;
         }
     }
 
@@ -731,26 +736,42 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
             int offset = around.getOffset();
             int start = around.getSelectionStart();
             int end = around.getSelectionEnd();
-            if (text == null || offset < 0 || start < 0 || end < 0
+            if (text == null || start < 0 || end < 0
                     || start > text.length() || end > text.length()) return null;
             // The bridge mirrors a collapsed caret only. Never authorize replacement
             // of the preceding word while there is a selection to its right.
-            return new Before(text.subSequence(0, Math.min(start, end)).toString(), start == end ? offset : -1);
+            if (start != end) return new Before("", -1, true);
+            if (offset < 0) return null;
+            return new Before(text.subSequence(0, start).toString(), offset, false);
         }
     }
 
     /** What the editor holds before the caret, and its absolute start when the editor reports it. */
-    private Before before(InputConnection ic) {
+    private Before before(InputConnection ic, boolean correction) {
         int request = Math.max(BEFORE_CARET, composingLength);
         Before window = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? Surrounding.before(ic, request) : null;
         if (window == null) {
             CharSequence text = ic.getTextBeforeCursor(request, 0);
             String suffix = text == null ? "" : text.toString();
-            int origin = text != null && caret >= suffix.length() && TextUtils.isEmpty(ic.getSelectedText(0))
-                    ? caret - suffix.length() : -1;
-            window = new Before(suffix, origin);
+            boolean selected = !TextUtils.isEmpty(ic.getSelectedText(0));
+            int position = caret;
+            if (correction && !selected) {
+                // Selection callbacks may lag behind a cursor move. Never authorize a
+                // destructive cycle from a cached caret and a matching repeated word.
+                ExtractedTextRequest requestSelection = new ExtractedTextRequest();
+                requestSelection.hintMaxChars = 1;
+                requestSelection.hintMaxLines = 1;
+                ExtractedText current = ic.getExtractedText(requestSelection, 0);
+                if (current == null || current.startOffset < 0 || current.selectionStart < 0
+                        || current.selectionStart != current.selectionEnd) return null;
+                position = current.startOffset + current.selectionStart;
+                if (position != caret) return null;
+            }
+            int origin = !selected && text != null && position >= suffix.length()
+                    ? position - suffix.length() : -1;
+            window = new Before(suffix, origin, selected);
         }
-        if (window.text.length() < composingLength) {
+        if (window.selected || window.text.length() < composingLength) {
             // A shortened mark and a moved caret can look exactly like a clipped suffix.
             // Keep the host text, but never reconstruct a word at an unverified location.
             ic.finishComposingText();
@@ -761,17 +782,19 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     }
 
     private String keyReply(InputConnection ic, int kind, int ch) {
-        Before before = before(ic);
+        boolean correction = kind == Native.CYCLE || kind == Native.ESCAPE;
+        Before before = before(ic, correction);
+        if (before == null || (before.selected && correction)) return "0";
         return Native.nativeKey(ime, kind, ch, before.text, before.start);
     }
 
     private String cycleModeReply(InputConnection ic) {
-        Before before = before(ic);
+        Before before = before(ic, false);
         return Native.nativeCycleMode(ime, before.text, before.start);
     }
 
     private String chooseReadingReply(InputConnection ic, int index) {
-        Before before = before(ic);
+        Before before = before(ic, false);
         return Native.nativeChooseReading(ime, index, before.text, before.start);
     }
 
