@@ -1370,6 +1370,43 @@ fn hyphen_digit_boundary_uses_the_same_correction_origin_on_both_sides() {
     }
 }
 
+// The old format has no evidence of whether the user accepted a candidate.
+// Never silently discard learned readings; allow targeted recovery instead.
+#[test]
+fn hyphen_existing_store_preserves_choices_and_supports_per_word_recovery() {
+    let path = correction_store("existing-hyphens");
+    std::fs::write(&path, r#"{"learned":{"to-do":"japanese","mo-do":"japanese"},"once":{"go-on":"japanese"},"shapes":{}}"#).unwrap();
+    let open = || make_engine(Some(path.clone()), &Languages::legacy(true));
+    let mut r = persistent_ja_rig(open());
+    r.type_("to-do");
+    assert_eq!(r.text(), "とーど");
+    // A single explicit correction removes the old preference on confirmation.
+    r.type_("⎋⏎");
+    assert_eq!(r.text(), "to-do");
+    let engine = open();
+    assert!(!engine.learned().contains_key("to-do"));
+    assert_eq!(engine.pending().get("to-do"), Some(&Language::English));
+    let mut r = persistent_ja_rig(engine.clone());
+    r.type_("to-do");
+    assert_eq!(r.text(), "to-do");
+    let mut r = persistent_ja_rig(engine.clone());
+    r.type_("go-on");
+    assert_eq!(r.text(), "go-on");
+    r.type_("⎋ ⎋⎋⏎");
+    assert_eq!(r.text(), "go-on");
+    assert_eq!(open().pending().get("go-on"), Some(&Language::Japanese));
+    // Forgetting one entry resets both the learned and pending maps for that key only.
+    engine.forget("go-on");
+    let engine = open();
+    assert!(!engine.pending().contains_key("go-on"));
+    assert_eq!(engine.learned().get("mo-do"), Some(&Language::Japanese));
+    let mut r = persistent_ja_rig(engine);
+    r.type_("go-on⎋⏎");
+    assert_eq!(open().pending().get("go-on"), Some(&Language::Japanese));
+    assert!(!open().learned().contains_key("go-on"));
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn hyphen_japanese_corrections_are_learned_for_enter_and_space() {
     for (keys, kana) in AMBIGUOUS_COMPOUNDS {
