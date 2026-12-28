@@ -153,16 +153,6 @@ public final class CursorSmoke {
             Selection.setSelection(text, 0);
             ic = Limited.create(context, text, 32);
             service = open(handle, ic);
-            service.onUpdateSelection(0, 0, 0, 0, -1, -1);
-            type(service, "hello ");
-            service.onUpdateSelection(0, 0, 6, 6, -1, -1);
-            service.onKeyDown(KeyEvent.KEYCODE_ESCAPE, cycle);
-            if (!text.toString().equals("ㅗ디ㅣㅐ ")) throw new AssertionError("legacy cycle: " + text);
-
-            Native.nativeActivate(handle, "cursor-smoke");
-            text.clear();
-            Selection.setSelection(text, 0);
-            service = open(handle, ic);
             type(service, "hellohello");
             ic.finishComposingText();
             ic.setSelection(5, 5);
@@ -191,6 +181,18 @@ public final class CursorSmoke {
                     || !text.toString().equals("hellotail") || Selection.getSelectionEnd(text) != 9) {
                 throw new AssertionError("active composition overwrote external selection: " + text);
             }
+
+            // This correction learns a new reading. Run it after the original-reading cases.
+            Native.nativeActivate(handle, "cursor-smoke");
+            text.clear();
+            Selection.setSelection(text, 0);
+            ic = Limited.create(context, text, 32);
+            service = open(handle, ic);
+            service.onUpdateSelection(0, 0, 0, 0, -1, -1);
+            type(service, "hello ");
+            service.onUpdateSelection(0, 0, 6, 6, -1, -1);
+            service.onKeyDown(KeyEvent.KEYCODE_ESCAPE, cycle);
+            if (!text.toString().equals("ㅗ디ㅣㅐ ")) throw new AssertionError("legacy cycle: " + text);
         } finally {
             Native.nativeDestroy(handle);
         }
@@ -289,8 +291,11 @@ public final class CursorSmoke {
         check(context, args[0], "hello ", "hello", 5, 5, true);
         check(context, args[0], repeat("메모 ", 24), "dkssud", 0, 0, false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            checkWindowEnd(context, args[0]);
-            checkSelectionAndFallback(context, args[0]);
+            // The successful Shift+Esc scenarios learn different readings of the same word.
+            checkWindowEnd(context, java.nio.file.Files.createTempDirectory(
+                    java.nio.file.Paths.get(args[0]), "window-").toString());
+            checkSelectionAndFallback(context, java.nio.file.Files.createTempDirectory(
+                    java.nio.file.Paths.get(args[0]), "selection-").toString());
             checkLimited(context, args[0]);
             checkLongComposition(context, args[0]);
         }
