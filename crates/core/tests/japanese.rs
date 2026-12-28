@@ -1435,7 +1435,13 @@ fn hyphen_conversion_restores_exact_keys_for_final_n() {
         assert_eq!(r.text(), "ごーおん");
         r.type_(suffix);
         match suffix {
-            "a" => assert_eq!(r.text(), "ごーおんあ"),
+            "a" => {
+                assert_eq!(r.text(), "ごーおんあ");
+                assert_eq!(r.session.keys(), "go-ona");
+                r.type_(" ⎋⎋⏎");
+                assert_eq!(r.text(), "go-ona");
+                assert!(!engine.pending().contains_key("go-on'a"));
+            }
             "1" => {
                 r.session.commit(&mut r.field);
                 assert_eq!(r.text(), "ごーおん1");

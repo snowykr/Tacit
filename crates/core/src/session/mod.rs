@@ -547,6 +547,8 @@ impl InputSession {
         #[cfg(feature = "japanese")]
         {
             self.ja.added_n_marker = false;
+            let len = self.word.keys().len();
+            self.word.n_boundaries.retain(|&end| end <= len);
         }
         if self.word.is_empty() {
             // The owned suffix is gone, but its preceding digit is still in the app.
@@ -806,10 +808,6 @@ impl InputSession {
     /// immediately (when no post-commit flip window opens) or in `finalize` when that window
     /// closes.
     fn finish_word(&mut self) -> Word {
-        #[cfg(feature = "japanese")]
-        if self.switched_from_english_compound() {
-            self.drop_n_marker();
-        }
         let engine_choice = self.committed_language();
         let language = self.word.override_language().unwrap_or(engine_choice);
         #[cfg(feature = "japanese")]

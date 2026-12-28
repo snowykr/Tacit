@@ -28,6 +28,7 @@ pub struct Conversion {
     pub(crate) user_forced: bool,
     /// A switch from a protected English compound is tentative until commit.
     pub(crate) from_english: bool,
+    pub(crate) n_boundaries: Vec<usize>,
     /// The clause committed immediately before this remaining reading.
     pub(crate) previous: Option<ConversionCandidate>,
 }
@@ -160,31 +161,23 @@ impl InputSession {
     /// Kana for the keys, with any English words inside the phrase kept as typed.
     pub(super) fn japanese_reading(&self, partial: bool) -> String {
         if !partial {
-            if let Some(segments) = self
-                .ja
-                .segmenter
-                .as_ref()
-                .and_then(|s| s.segment(self.word.keys()))
-            {
+            let keys = self.word.kana_keys();
+            if let Some(segments) = self.ja.segmenter.as_ref().and_then(|s| s.segment(&keys)) {
                 return JapaneseSegmenter::text(&segments);
             }
-            return RomajiComposer::compose(self.word.keys(), false).text;
+            return RomajiComposer::compose(&keys, false).text;
         }
         self.japanese_partial_reading().0
     }
 
     /// The visible reading and only the pending letters belonging to its Japanese tail.
     fn japanese_partial_reading(&self) -> (String, String) {
-        let composed = RomajiComposer::compose(self.word.keys(), true);
+        let keys = self.word.kana_keys();
+        let composed = RomajiComposer::compose(&keys, true);
         // While typing, a consonant at the end is just waiting for its vowel (watashihag → わたしはg),
         // not a stray letter to split an English word ("hag") out of.
         if composed.stray_letters > 0 {
-            if let Some(segments) = self
-                .ja
-                .segmenter
-                .as_ref()
-                .and_then(|s| s.segment(self.word.keys()))
-            {
+            if let Some(segments) = self.ja.segmenter.as_ref().and_then(|s| s.segment(&keys)) {
                 // While typing, the last segment may still be growing; keep its pending letters visible.
                 if let Some((last, head)) = segments.split_last() {
                     let (tail, pending) = match last {
@@ -287,7 +280,7 @@ impl InputSession {
 
     // MARK: - Conversion
 
-    pub(super) fn switched_from_english_compound(&self) -> bool {
+    fn switched_from_english_compound(&self) -> bool {
         self.word.correction_origin() == Some(Language::English) && self.word.keys().contains('-')
     }
 
@@ -331,9 +324,6 @@ impl InputSession {
             }
         }
         self.ja.live_suppressed = false;
-        if from_english {
-            self.drop_n_marker();
-        }
         self.ja.conversion = Some(Conversion {
             kana: kana.clone(),
             keys: std::mem::take(self.word.keys_mut()),
@@ -341,6 +331,7 @@ impl InputSession {
             selected,
             user_forced,
             from_english,
+            n_boundaries: std::mem::take(&mut self.word.n_boundaries),
             previous: self.word.previous_clause.take(),
         });
         self.word.release();
@@ -368,12 +359,10 @@ impl InputSession {
     ) {
         let (kana, keys, from_english) = if let Some(c) = conversion {
             self.word.previous_clause = c.previous;
+            self.word.n_boundaries = c.n_boundaries;
             (c.kana, c.keys, c.from_english)
         } else {
             let from_english = self.switched_from_english_compound();
-            if from_english {
-                self.drop_n_marker();
-            }
             (
                 self.japanese_reading(false),
                 self.word.keys().to_owned(),
@@ -396,6 +385,7 @@ impl InputSession {
             selected: 0,
             user_forced: from_english,
             from_english,
+            n_boundaries: std::mem::take(&mut self.word.n_boundaries),
             previous: self.word.previous_clause.take(),
         });
         self.word.keys_mut().clear();
@@ -452,6 +442,7 @@ impl InputSession {
             selected: 0,
             user_forced: conversion.user_forced,
             from_english: conversion.from_english,
+            n_boundaries: conversion.n_boundaries.clone(),
             previous: conversion.previous.clone(),
         })
     }
@@ -534,7 +525,9 @@ impl InputSession {
                 self.ja.live_suppressed = true; // "back to kana" means kana, also with live conversion
                                                 // Back to editing the romaji — when it still spells the reading. After part of a
                                                 // phrase with English in it was committed it may not; keep the kana rather than lose it.
-                if JapaneseSegmenter::reading_of(&conversion.keys, self.ja.segmenter.as_ref())
+                let spelling =
+                    super::word::WordState::marked_keys(&conversion.keys, &conversion.n_boundaries);
+                if JapaneseSegmenter::reading_of(&spelling, self.ja.segmenter.as_ref())
                     != conversion.kana
                 {
                     self.record_conversion(&conversion);
@@ -546,9 +539,16 @@ impl InputSession {
                 // letting it wait for a vowel again.
                 let mut keys = conversion.keys.clone();
                 self.word.syllable_start = None;
+                self.word.n_boundaries = conversion.n_boundaries;
                 if keys.ends_with('n') && !keys.ends_with("nn") {
-                    keys.push('\'');
-                    self.ja.added_n_marker = true;
+                    if conversion.from_english || !self.word.n_boundaries.is_empty() {
+                        if self.word.n_boundaries.last() != Some(&keys.len()) {
+                            self.word.n_boundaries.push(keys.len());
+                        }
+                    } else {
+                        keys.push('\'');
+                        self.ja.added_n_marker = true;
+                    }
                 }
                 *self.word.keys_mut() = keys;
                 self.word.previous_clause = conversion.previous;
@@ -598,7 +598,30 @@ impl InputSession {
         if rest.is_empty() {
             return;
         }
-        let rest_keys = Self::keys_after(&conversion.keys, candidate.kana_count);
+        let spelling =
+            super::word::WordState::marked_keys(&conversion.keys, &conversion.n_boundaries);
+        let rest_keys = Self::keys_after(&spelling, candidate.kana_count);
+        // keys_after returns a suffix of the marked spelling. Map its offsets back
+        // to the raw keys before exposing the next clause for editing.
+        let cut = spelling.len() - rest_keys.len();
+        let mut raw_cut = cut;
+        for &end in &conversion.n_boundaries {
+            if end < raw_cut {
+                raw_cut -= 1;
+            }
+        }
+        let (rest_keys, n_boundaries) = if conversion.n_boundaries.is_empty() {
+            (rest_keys, Vec::new())
+        } else {
+            let offsets = conversion
+                .n_boundaries
+                .iter()
+                .copied()
+                .filter(|&end| end > raw_cut)
+                .map(|end| end - raw_cut)
+                .collect();
+            (conversion.keys[raw_cut..].to_owned(), offsets)
+        };
         let candidates = self.conversion_candidates_after(&rest, Some(&candidate));
         if candidates.is_empty() {
             client.insert_text(&rest, None);
@@ -611,6 +634,7 @@ impl InputSession {
                 selected: 0,
                 user_forced: false,
                 from_english: false,
+                n_boundaries,
                 previous: Some(candidate),
             };
             let display = rest_conversion.display();
@@ -728,15 +752,21 @@ impl InputSession {
     /// typed as composes to it. A letter still waiting for its vowel goes alone (かんこk → かんこ),
     /// and so does anything in a phrase with English in it.
     pub(super) fn delete_kana(&mut self) {
-        let composed = RomajiComposer::compose(self.word.keys(), true);
+        let keys = self.word.kana_keys();
+        let composed = RomajiComposer::compose(&keys, true);
         if composed.pending.is_empty() && composed.stray_letters == 0 && !composed.text.is_empty() {
             let shorter: String = composed
                 .text
                 .chars()
                 .take(char_count(&composed.text) - 1)
                 .collect();
-            if let Some(keys) = Self::keys_spelling(&shorter, self.word.keys()) {
-                *self.word.keys_mut() = keys;
+            if let Some(mut shorter_keys) = Self::keys_spelling(&shorter, &keys) {
+                for (index, &end) in self.word.n_boundaries.iter().enumerate().rev() {
+                    if shorter_keys.as_bytes().get(end + index) == Some(&b'\'') {
+                        shorter_keys.remove(end + index);
+                    }
+                }
+                *self.word.keys_mut() = shorter_keys;
                 return;
             }
         }
@@ -770,11 +800,7 @@ impl InputSession {
 
     pub(super) fn drop_n_marker(&mut self) {
         if self.ja.added_n_marker && self.word.keys().ends_with('\'') {
-            if self.switched_from_english_compound() {
-                self.word.remove_synthetic_marker();
-            } else {
-                self.word.keys_mut().pop();
-            }
+            self.word.keys_mut().pop();
         }
         self.ja.added_n_marker = false;
     }
