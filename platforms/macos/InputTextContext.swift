@@ -8,10 +8,29 @@ protocol CommittedTextReader: AnyObject {
     func string(in range: NSRange) -> String?
 }
 
+/// One monotonic deadline across capture, binding and all reads in a synchronous callback.
+/// Reentrant IMK callbacks must not refresh it. Timers start a separate operation.
+enum AXReadBudget {
+    @TaskLocal private static var deadline: TimeInterval?
+
+    static func withBudget<T>(now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                              _ body: () -> T) -> T {
+        if deadline != nil { return body() }
+        return $deadline.withValue(now + 0.080, operation: body)
+    }
+
+    static func timeout(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Float? {
+        guard let deadline = deadline, deadline - now >= 0.001 else { return nil }
+        return Float(min(0.020, deadline - now))
+    }
+}
+
 /// AX is only a bounded read witness. Native writes remain the controller's IMK work.
 final class AXCommittedTextReader: CommittedTextReader {
-    // Per-message transport timeout, not an aggregate operation deadline.
-    private static let messagingTimeout: Float = 0.020
+    private static func allowMessage(_ element: AXUIElement) -> Bool {
+        guard let timeout = AXReadBudget.timeout() else { return false }
+        return AXUIElementSetMessagingTimeout(element, timeout) == .success
+    }
     private let element: AXUIElement
     private let application: NSRunningApplication
     private let pid: pid_t
@@ -26,7 +45,7 @@ final class AXCommittedTextReader: CommittedTextReader {
 
     /// Captures identity/capabilities only, without reading any selection or text.
     static func capture(expectedBundle: String) -> AXCommittedTextReader? {
-        guard !expectedBundle.isEmpty, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        guard AXReadBudget.timeout() != nil, !expectedBundle.isEmpty, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
         let applications = NSRunningApplication.runningApplications(withBundleIdentifier: expectedBundle)
             .filter { !$0.isTerminated }
         guard applications.count == 1, let application = applications.first,
@@ -35,7 +54,6 @@ final class AXCommittedTextReader: CommittedTextReader {
               frontmost.processIdentifier == application.processIdentifier,
               frontmost.bundleIdentifier == expectedBundle,
               let element = focusedElement(pid: application.processIdentifier) else { return nil }
-        guard AXUIElementSetMessagingTimeout(element, messagingTimeout) == .success else { return nil }
         let reader = AXCommittedTextReader(element: element, application: application, bundle: expectedBundle)
         return reader.hasCapabilities() && reader.isCurrent() ? reader : nil
     }
@@ -51,7 +69,8 @@ final class AXCommittedTextReader: CommittedTextReader {
         var requested = CFRange(location: range.location, length: range.length)
         guard let parameter = AXValueCreate(.cfRange, &requested) else { return nil }
         var value: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+        guard Self.allowMessage(element),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
                                                         parameter, &value) == .success,
               let value = value, let text = Self.text(from: value, in: range),
               isCurrent() else { return nil }
@@ -78,15 +97,15 @@ final class AXCommittedTextReader: CommittedTextReader {
 
     private static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        guard allowMessage(element),
+              AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
     }
 
     private static func focusedElement(pid: pid_t) -> AXUIElement? {
         guard pid > 0 else { return nil }
         let root = AXUIElementCreateApplication(pid)
-        guard AXUIElementSetMessagingTimeout(root, messagingTimeout) == .success,
-              let value = attribute(kAXFocusedUIElementAttribute, of: root),
+        guard let value = attribute(kAXFocusedUIElementAttribute, of: root),
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
@@ -110,7 +129,7 @@ final class AXCommittedTextReader: CommittedTextReader {
     }
 
     private func isCurrent() -> Bool {
-        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), applicationIsCurrent() else { return false }
+        guard AXReadBudget.timeout() != nil, AXIsProcessTrusted(), !IsSecureEventInputEnabled(), applicationIsCurrent() else { return false }
         var elementPID: pid_t = 0
         guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == pid,
               let focused = Self.focusedElement(pid: pid), CFEqual(element, focused),
@@ -119,6 +138,7 @@ final class AXCommittedTextReader: CommittedTextReader {
               role == kAXTextFieldRole || role == kAXTextAreaRole,
               booleanAttribute(kAXEnabledAttribute), booleanAttribute(kAXFocusedAttribute) else { return false }
         var subrole: CFTypeRef?
+        guard Self.allowMessage(element) else { return false }
         let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
         if subroleResult == .success {
             guard let subrole = subrole, CFGetTypeID(subrole) == CFStringGetTypeID(),
@@ -128,7 +148,8 @@ final class AXCommittedTextReader: CommittedTextReader {
         }
         guard let stillFocused = Self.focusedElement(pid: pid), CFEqual(element, stillFocused),
               AXUIElementGetPid(stillFocused, &elementPID) == .success, elementPID == pid,
-              applicationIsCurrent(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return false }
+              applicationIsCurrent(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              AXReadBudget.timeout() != nil else { return false }
         return true
     }
 
@@ -136,11 +157,11 @@ final class AXCommittedTextReader: CommittedTextReader {
         var attributes: CFArray?
         var parameterized: CFArray?
         var selectionSettable: DarwinBoolean = false
-        guard AXUIElementCopyAttributeNames(element, &attributes) == .success,
+        guard Self.allowMessage(element), AXUIElementCopyAttributeNames(element, &attributes) == .success,
               let names = attributes as? [String], names.contains(kAXSelectedTextRangeAttribute),
-              AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
+              Self.allowMessage(element), AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
               let parameters = parameterized as? [String], parameters.contains(kAXStringForRangeParameterizedAttribute),
-              AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
+              Self.allowMessage(element), AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
                                             &selectionSettable) == .success, selectionSettable.boolValue else { return false }
         // Settable-selection metadata is not write permission or IMK/AX coordinate agreement.
         return true

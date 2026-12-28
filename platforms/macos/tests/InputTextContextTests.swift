@@ -25,9 +25,26 @@ struct InputTextContextTests {
         testTakeMarkedTextIsSingleUseAndClearsOrigin()
         testEmptyMarkEndsCompositionAndClearsOrigin()
         testCompositionStateIsInstanceLocal()
+        testAXReadDeadline()
         testAXSelectionDecodingRejectsInvalidTypesAndRanges()
         testAXTextDecodingRequiresBoundedExactUTF16()
         print("InputTextContext tests passed.")
+    }
+
+    private static func testAXReadDeadline() {
+        AXReadBudget.withBudget(now: 10) {
+            precondition(AXReadBudget.timeout(now: 10) == 0.020)
+            AXReadBudget.withBudget(now: 10.075) {
+                let remaining = AXReadBudget.timeout(now: 10.075)!
+                precondition(abs(remaining - 0.005) < 0.00001, "nested reads share the original deadline")
+                precondition(AXReadBudget.timeout(now: 10.080) == nil)
+            }
+            precondition(AXReadBudget.timeout(now: 10.081) == nil)
+        }
+        precondition(AXReadBudget.timeout(now: 10) == nil)
+        AXReadBudget.withBudget(now: 11) {
+            precondition(AXReadBudget.timeout(now: 11) == 0.020, "new event gets its own deadline")
+        }
     }
 
     private static func testAXSelectionDecodingRejectsInvalidTypesAndRanges() {

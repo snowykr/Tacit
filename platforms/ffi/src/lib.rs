@@ -250,6 +250,11 @@ pub extern "C" fn ts_paused(h: *mut TacitHandle) -> c_int {
     with(h, false, |state| state.ime.paused()) as c_int
 }
 
+#[no_mangle]
+pub extern "C" fn ts_is_converting(h: *mut TacitHandle) -> c_int {
+    with(h, false, |state| state.ime.is_converting()) as c_int
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

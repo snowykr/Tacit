@@ -370,6 +370,10 @@ impl Ime {
         self.session.paused()
     }
 
+    pub fn is_converting(&self) -> bool {
+        self.session.is_converting()
+    }
+
     /// Next mode (tacit → Korean → English), under the same contract as `toggle_pause`.
     pub fn cycle_mode(&mut self, before: Option<&str>, before_start: Option<usize>) -> String {
         self.run(before, before_start, |s, c| {

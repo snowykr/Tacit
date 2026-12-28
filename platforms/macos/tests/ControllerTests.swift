@@ -159,6 +159,7 @@ struct ControllerTests {
             ("empty_mark_bounds", testEmptyMarkBounds),
             ("explicit_shift_space", testExplicitShiftSpace),
             ("explicit_shift_space_idle", testExplicitShiftSpaceIdle),
+            ("explicit_shift_space_japanese_conversion", testExplicitShiftSpaceJapaneseConversion),
             ("local_general_words", testLocalGeneralWords),
             ("local_delayed_capture_intent", testLocalDelayedCaptureIntent),
             ("local_capture_interruptions", testLocalCaptureInterruptions),
@@ -2921,6 +2922,37 @@ struct ControllerTests {
         for modifiers: NSEvent.ModifierFlags in [[.shift, .control], [.shift, .command], [.shift, .function]] {
             precondition(!press(" ", keyCode: 49, controller: disabled, client: client, modifiers: modifiers))
         }
+    }
+
+    private static func japanesePackEnabled() -> Bool {
+        let url = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TACIT_HOME"]!)
+            .appendingPathComponent("settings.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let languages = object["languages"] as? [String] else { return false }
+        return languages.contains("ja")
+    }
+
+    private static func testExplicitShiftSpaceJapaneseConversion() {
+        guard japanesePackEnabled() else { return }
+        let client = RecordingClient(text: "")
+        client.setConformingRangeReadEchoes(true)
+        let controller = makeController(client)
+        controller.activateServer(client)
+        for key in "henkan" {
+            precondition(press(String(key), keyCode: 0, controller: controller, client: client))
+        }
+        expectMark(client, at: 0, text: "へんかn", "Japanese preview precedes conversion")
+        precondition(press(" ", keyCode: 49, controller: controller, client: client),
+                     "Space opens candidate conversion")
+        let first = nativeMarkedText(client)
+        precondition(first == "変換", "Space must open candidate conversion")
+        precondition(explicitCycle(client, controller), "Shift+Space is reserved during conversion")
+        let next = nativeMarkedText(client)
+        precondition(next == "返還", "Shift+Space must advance, not cancel candidate conversion to kana")
+        precondition(press("\r", keyCode: 36, controller: controller, client: client))
+        precondition(client.documentText == next, "Enter commits the advanced candidate")
+        precondition(RecentRange.isAbsentMark(client.nativeMarkedRange))
     }
 
     private static func testLocalGeneralWords() {

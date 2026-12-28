@@ -34,6 +34,8 @@ char *ts_key(TacitHandle *h, int kind, uint32_t ch, const char *before, int64_t 
 void ts_reset(TacitHandle *h);
 char *ts_toggle_pause(TacitHandle *h, const char *before, int64_t before_start);
 int ts_paused(TacitHandle *h);
+/* Whether a Japanese candidate conversion is open. */
+int ts_is_converting(TacitHandle *h);
 
 /* Same-field ordinary termination, using only owned composing text and its saved origin.
    Returns the ordinary consumed/M/I/B protocol; preserves eligible recent ownership.

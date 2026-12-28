@@ -306,7 +306,7 @@ class TacitController: IMKInputController {
     }
 
     override func commitComposition(_ sender: Any!) {
-        commitComposition(sender, terminating: false)
+        AXReadBudget.withBudget { commitComposition(sender, terminating: false) }
     }
 
     private func commitComposition(_ sender: Any!, terminating: Bool) {
@@ -359,6 +359,10 @@ class TacitController: IMKInputController {
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        AXReadBudget.withBudget { handleKey(event, client: sender) }
+    }
+
+    private func handleKey(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let ime = ime, let event = event,
               event.type == .keyDown || event.type == .flagsChanged,
               let input = sender as? IMKTextInput else { return false }
@@ -401,15 +405,20 @@ class TacitController: IMKInputController {
             // Missing modifier flags cannot be inferred from a later event.
             guard recent(["type": "cycle_status"])?.status == "accepted", current(token) else { return false }
             heldShift.cancel()
-            // One intent while capture settles; issued replacements reject/coalesce repeats.
+            // With a Japanese candidate conversion open, the existing printable-Space
+            // path advances the selected candidate instead of cycling back to kana.
+            // Keep the ordinary explicit cycle for every other composition.
             if localEdit != nil || applying { return true }
-            queuedExplicitCycle = true
-            if pendingDelimiter == nil && delayedCapture == nil {
-                _ = dispatchCycle(input, token, allowLocal: true)
-                queuedExplicitCycle = false
+            if ts_is_converting(ime) == 0 {
+                // One intent while capture settles; issued replacements reject/coalesce repeats.
+                queuedExplicitCycle = true
+                if pendingDelimiter == nil && delayedCapture == nil {
+                    _ = dispatchCycle(input, token, allowLocal: true)
+                    queuedExplicitCycle = false
+                }
+                // An enabled explicit command is reserved even when no conversion is possible.
+                return true
             }
-            // An enabled explicit command is reserved even when no conversion is possible.
-            return true
         }
         // A segment can also own a synchronous write. Forward nested input
         // before segment invalidation clears the write's applying flag.
@@ -1224,7 +1233,9 @@ class TacitController: IMKInputController {
 
     /// A short bounded IPC settlement window, injectable without real timers in tests.
     func scheduleReconversionRead(after delay: TimeInterval, _ action: @escaping () -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            AXReadBudget.withBudget(action)
+        }
     }
 
     /// Bind only the originally captured field and occurrence, before forwarding a key.
