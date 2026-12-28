@@ -490,7 +490,8 @@ impl DecisionEngine for HeuristicEngine {
                     if finished + offset <= self.english.average_log_probability(keys) {
                         return None;
                     }
-                    if keys.split('-').all(|part| self.english.is_common_word(part)) {
+                    let mut parts = keys.split('-');
+                    if parts.all(|part| self.english.is_common_word(part)) {
                         return None;
                     }
                 }
