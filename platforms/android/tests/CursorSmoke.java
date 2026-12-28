@@ -196,6 +196,18 @@ public final class CursorSmoke {
                 throw new AssertionError("active composition overwrote external selection: " + text);
             }
 
+            // A fresh service does not know the composing span retained by the editor.
+            Native.nativeActivate(handle, "cursor-smoke");
+            ic.setComposingRegion(0, 5);
+            ic.setSelection(5, 9);
+            service = open(handle, ic);
+            if ((boolean) send.invoke(service, ic, Native.CYCLE, 0, KeyEvent.KEYCODE_ESCAPE, false)
+                    || BaseInputConnection.getComposingSpanStart(text) >= 0) {
+                throw new AssertionError("retained editor mark after restart");
+            }
+            send.invoke(service, ic, Native.PRINTABLE, (int) ' ', KeyEvent.KEYCODE_SPACE, true);
+            if (!text.toString().equals("hello ")) throw new AssertionError("wrong replacement after restart: " + text);
+
             // This correction learns a new reading. Run it after the original-reading cases.
             Native.nativeActivate(handle, "cursor-smoke");
             text.clear();

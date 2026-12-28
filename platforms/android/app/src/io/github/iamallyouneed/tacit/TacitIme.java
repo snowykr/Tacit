@@ -784,10 +784,10 @@ public class TacitIme extends InputMethodService implements KeyboardView.OnKeybo
     }
 
     private void detachComposition(InputConnection ic) {
-        boolean hadMark = composingLength > 0;
         composingLength = 0;
         Native.nativeReset(ime);
-        if (hadMark) ic.finishComposingText();
+        // A restarted service may have lost its length while the editor still has a span.
+        ic.finishComposingText();
     }
 
     private String keyReply(InputConnection ic, int kind, int ch) {
