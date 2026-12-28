@@ -1428,15 +1428,30 @@ fn hyphen_candidate_cancel_keeps_the_original_correction_baseline() {
 
 #[test]
 fn hyphen_conversion_restores_exact_keys_for_final_n() {
-    let mut r = JaRig::new("ja-hyphen-final-n");
-    r.type_("go-on⎋ ⎋");
-    assert_eq!(r.session.keys(), "go-on");
-    r.type_("⏎");
-    assert_eq!(r.text(), "ごーおん");
-    assert_eq!(
-        r.session.engine().pending().get("go-on"),
-        Some(&Language::Japanese)
-    );
+    for suffix in ["⏎", " ⏎", "a", "⎋⏎", "1", "⎋1"] {
+        let engine = make_engine(Some(correction_store("final-n")), &Languages::legacy(true));
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_("go-on⎋ ⎋");
+        assert_eq!(r.text(), "ごーおん");
+        r.type_(suffix);
+        match suffix {
+            "a" => assert_eq!(r.text(), "ごーおんあ"),
+            "1" => {
+                r.session.commit(&mut r.field);
+                assert_eq!(r.text(), "ごーおん1");
+                assert_eq!(engine.pending().get("go-on"), Some(&Language::Japanese));
+            }
+            "⎋⏎" | "⎋1" => {
+                r.session.commit(&mut r.field);
+                assert_eq!(r.text(), if suffix == "⎋1" { "go-on1" } else { "go-on" });
+                assert!(engine.pending().is_empty());
+            }
+            _ => {
+                assert_eq!(r.text(), "ごーおん");
+                assert_eq!(engine.pending().get("go-on"), Some(&Language::Japanese));
+            }
+        }
+    }
 }
 
 #[test]

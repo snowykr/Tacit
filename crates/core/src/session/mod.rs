@@ -806,6 +806,10 @@ impl InputSession {
     /// immediately (when no post-commit flip window opens) or in `finalize` when that window
     /// closes.
     fn finish_word(&mut self) -> Word {
+        #[cfg(feature = "japanese")]
+        if self.switched_from_english_compound() {
+            self.drop_n_marker();
+        }
         let engine_choice = self.committed_language();
         let language = self.word.override_language().unwrap_or(engine_choice);
         #[cfg(feature = "japanese")]

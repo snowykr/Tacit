@@ -43,6 +43,12 @@ impl WordState {
         self.invalidate_correction_origin();
         &mut self.keys
     }
+    /// Removing a session-inserted n marker is not a user edit to the compound.
+    #[cfg(feature = "japanese")]
+    pub(super) fn remove_synthetic_marker(&mut self) {
+        debug_assert!(self.keys.ends_with('\''));
+        self.keys.pop();
+    }
     pub fn correction_origin(&self) -> Option<Language> {
         self.correction_origin
     }

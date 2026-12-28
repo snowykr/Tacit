@@ -287,7 +287,7 @@ impl InputSession {
 
     // MARK: - Conversion
 
-    fn switched_from_english_compound(&self) -> bool {
+    pub(super) fn switched_from_english_compound(&self) -> bool {
         self.word.correction_origin() == Some(Language::English) && self.word.keys().contains('-')
     }
 
@@ -331,6 +331,9 @@ impl InputSession {
             }
         }
         self.ja.live_suppressed = false;
+        if from_english {
+            self.drop_n_marker();
+        }
         self.ja.conversion = Some(Conversion {
             kana: kana.clone(),
             keys: std::mem::take(self.word.keys_mut()),
@@ -367,10 +370,14 @@ impl InputSession {
             self.word.previous_clause = c.previous;
             (c.kana, c.keys, c.from_english)
         } else {
+            let from_english = self.switched_from_english_compound();
+            if from_english {
+                self.drop_n_marker();
+            }
             (
                 self.japanese_reading(false),
                 self.word.keys().to_owned(),
-                self.switched_from_english_compound(),
+                from_english,
             )
         };
         let forms = vec![
@@ -539,9 +546,7 @@ impl InputSession {
                 // letting it wait for a vowel again.
                 let mut keys = conversion.keys.clone();
                 self.word.syllable_start = None;
-                // For a deferred correction restore the exact editable keys: the
-                // synthetic apostrophe must never become part of the learned spelling.
-                if !conversion.from_english && keys.ends_with('n') && !keys.ends_with("nn") {
+                if keys.ends_with('n') && !keys.ends_with("nn") {
                     keys.push('\'');
                     self.ja.added_n_marker = true;
                 }
@@ -765,7 +770,11 @@ impl InputSession {
 
     pub(super) fn drop_n_marker(&mut self) {
         if self.ja.added_n_marker && self.word.keys().ends_with('\'') {
-            self.word.keys_mut().pop();
+            if self.switched_from_english_compound() {
+                self.word.remove_synthetic_marker();
+            } else {
+                self.word.keys_mut().pop();
+            }
         }
         self.ja.added_n_marker = false;
     }
