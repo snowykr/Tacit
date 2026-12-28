@@ -109,15 +109,20 @@ void ts_discard(TacitHandle *h);
    Capture id is a receipt, distinct from stable occurrence. The two-stage capture_ack path requires
    exact word acknowledgement after native insertion and no mark. A passed-through delimiter
    then requires word+boundary observation at the next event, never synthetic insertion.
-   Alternatively, capture_committed can verify the settled word plus host Space together
-   without a prior word ack. Set moved_left only for one observed plain Left after Space.
+   Alternatively, capture_committed verifies the settled word plus nonempty host delimiter
+   without a prior word ack. Require no intervening edits and a collapsed caret after the
+   delimiter. Set moved_left only for exactly one observed plain Left after ASCII Space;
+   in that case the actual collapsed caret must be immediately before that Space.
    An immediate flip gets a fresh receipt on the SAME occurrence, directly at boundary stage.
 
    delete_ready authorizes observation of one host Backspace, not a synthetic edit or a
    completed deletion. Pass the original key through once. Use the returned id to send
    delimiter_ack with the local postflight observation after delimiter_prepare, or delete_ack
    with the postflight snapshot after delete_prepare. delimiter_prepare.right may be null
-   when optional right context is unknown; this does not establish document end.
+   when optional right context is unknown; this does not establish document end. Otherwise
+   right extends the same observation by 1 or 2 UTF-16 units with unchanged selection.
+   For delimiter_ack read from the same origin, omitting the deleted Space and including
+   only the suffix witnessed by right (none for null). The caret moves back one unit.
    Replayed/stale IDs cannot settle a newer operation. Null observations/snapshots in ack
    requests report failed native access/application, not success. After rejected validation invalidate rather
    than attempting compensating edits or reconstructing ownership from text equality.
@@ -126,7 +131,9 @@ void ts_discard(TacitHandle *h);
    then ack its id with the actual postflight snapshot. Verify exact text, mark, caret,
    document-length delta and unchanged bounded outside context. Mark uses string-relative
    end selection (UTF-16 length,0). For local_prepare, use ranged insert and local_ack with
-   the observed local window (range, text, no mark and caret), not a document length.
+   the full post-edit window at the local_prepare origin: unchanged left context, new word,
+   and retained right context. Use their combined UTF-16 length, not a document length.
+   Require no mark and a collapsed caret at the new word end.
    Never translate historical edits to ordinary M/I/B or reinsert delimiters/suffixes. Confirm
    keeps the shown word, cancel restores the pre-open word; both remove the mark and end at
    the resulting word end before the retained delimiter. Secure/lifecycle changes
