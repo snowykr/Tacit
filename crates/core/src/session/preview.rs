@@ -35,20 +35,24 @@ pub struct Trace {
 }
 
 impl InputSession {
+    pub(super) fn protects_english_hyphen(&self, keys: &str) -> bool {
+        // Re-scoring before a digit must use the reading before any manual cycle.
+        self.word
+            .correction_origin()
+            .or(self.word.preview_language())
+            == Some(Language::English)
+            && matches!(self.previous_language, None | Some(Language::English))
+            && keys.contains('-')
+            && keys.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+    }
+
     pub(super) fn decide(&mut self, partial: bool) -> Decision {
         let ctx = DecisionContext {
             previous_language: self.previous_language,
             partial,
             after_digit: self.word_after_digit,
             before_digit: self.word_before_digit,
-            english_hyphen: self.word.preview_language() == Some(Language::English)
-                && matches!(self.previous_language, None | Some(Language::English))
-                && self.word.keys().contains('-')
-                && self
-                    .word
-                    .keys()
-                    .bytes()
-                    .all(|b| b.is_ascii_alphabetic() || b == b'-'),
+            english_hyphen: self.protects_english_hyphen(self.word.keys()),
         };
         let mut d = self.engine.decide(self.word.keys(), &ctx);
         // A completed Korean ending on a known English stem must be visible before confirmation.

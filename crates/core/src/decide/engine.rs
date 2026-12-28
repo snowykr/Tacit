@@ -464,12 +464,12 @@ impl DecisionEngine for HeuristicEngine {
             .filter(|_| !shift_overlap)
             .and_then(|model| {
                 let score = model.score(keys, context.partial && !known)?;
-                if context.english_hyphen && self.english_on {
+                if context.english_hyphen && self.english_on && score.composition.stray_letters == 0 {
                     // Require evidence beyond the non-letter penalty. Compare a finished
                     // reading with the English letters alone, but keep the ordinary partial
                     // score and rendering (including pending n) when Japanese qualifies.
                     let reading = &score.composition;
-                    if keys.ends_with('-') || reading.stray_letters != 0
+                    if keys.ends_with('-')
                         || !matches!(reading.pending.as_str(), "" | "n")
                     {
                         return None;
@@ -479,7 +479,13 @@ impl DecisionEngine for HeuristicEngine {
                     } else {
                         model.score(keys, false)?.average_log_probability
                     };
-                    if finished + self.japanese_offset <= self.english.average_log_probability(keys) {
+                    // A single kana after the mark (no-da, api-do) often starts a longer
+                    // English word. Require it to win without the Japanese offset.
+                    let tail = reading.text.rsplit('ー').next().unwrap_or_default();
+                    let offset = if tail.chars().count() > 1 { self.japanese_offset } else { 0.0 };
+                    if finished + offset <= self.english.average_log_probability(keys)
+                        || keys.split('-').all(|part| self.english.is_common_word(part))
+                    {
                         return None;
                     }
                 }
@@ -499,11 +505,26 @@ impl DecisionEngine for HeuristicEngine {
             }
         }
         #[cfg(feature = "japanese")]
-        let japanese_score = j.as_ref().map(|score| {
-            score.average_log_probability.max(
-                segmented
-                    .as_ref()
-                    .map_or(f64::NEG_INFINITY, |(_, s)| s / count),
+        let japanese_score = j.as_ref().and_then(|score| {
+            if context.english_hyphen && self.english_on && score.composition.stray_letters > 0 {
+                // A Latin suffix alone (api-client) isn't evidence for Japanese. A
+                // Japanese continuation after a known English span (cacheでけんさく) is.
+                let (parts, total) = segmented.as_ref()?;
+                return match parts.last()? {
+                    Segment::Japanese { keys, kana }
+                        if !keys.contains('-') && kana.chars().count() >= 3 =>
+                    {
+                        Some(total / count)
+                    }
+                    _ => None,
+                };
+            }
+            Some(
+                score.average_log_probability.max(
+                    segmented
+                        .as_ref()
+                        .map_or(f64::NEG_INFINITY, |(_, s)| s / count),
+                ),
             )
         });
 

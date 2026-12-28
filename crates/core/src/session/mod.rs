@@ -733,7 +733,7 @@ impl InputSession {
             self.commit(client);
             return false;
         }
-        self.show_kana_forms(katakana, None, None, client);
+        self.show_kana_forms(katakana, None, client);
         true
     }
 
@@ -750,6 +750,7 @@ impl InputSession {
         self.close_flip_window();
         #[cfg(feature = "japanese")]
         if let Some(conversion) = self.ja.conversion.take() {
+            self.record_conversion(&conversion);
             let display = conversion.display();
             client.insert_text(&display, None);
             self.note_brackets(&display);

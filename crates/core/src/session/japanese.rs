@@ -26,6 +26,8 @@ pub struct Conversion {
     pub selected: usize,
     /// The user chose Japanese for these keys with Esc (going back to kana keeps that).
     pub(crate) user_forced: bool,
+    /// A switch from a protected English compound is tentative until commit.
+    pub(crate) from_english: bool,
     /// The clause committed immediately before this remaining reading.
     pub(crate) previous: Option<ConversionCandidate>,
 }
@@ -285,6 +287,16 @@ impl InputSession {
 
     // MARK: - Conversion
 
+    fn switched_from_english_compound(&self) -> bool {
+        self.word.correction_origin() == Some(Language::English) && self.word.keys().contains('-')
+    }
+
+    pub(super) fn record_conversion(&mut self, conversion: &Conversion) {
+        if conversion.from_english {
+            self.record(&conversion.keys, Language::Japanese, Language::English);
+        }
+    }
+
     pub(super) fn start_conversion(&mut self, client: &mut dyn TextClient) {
         let kana = self.japanese_reading(false);
         if self.ja.converter.is_none() || kana.is_empty() {
@@ -292,7 +304,8 @@ impl InputSession {
         }
         let user_forced =
             self.word.forced() == Some(Language::Japanese) && self.word.forced_by_user();
-        if user_forced {
+        let from_english = user_forced && self.switched_from_english_compound();
+        if user_forced && !from_english {
             let keys = self.word.keys().to_owned();
             let engine_choice = self.committed_language();
             self.record(&keys, Language::Japanese, engine_choice);
@@ -323,6 +336,7 @@ impl InputSession {
             candidates,
             selected,
             user_forced,
+            from_english,
             previous: self.word.previous_clause.take(),
         });
         self.word.release();
@@ -342,12 +356,19 @@ impl InputSession {
     pub(super) fn show_kana_forms(
         &mut self,
         katakana_first: bool,
-        kana: Option<String>,
-        keys: Option<String>,
+        conversion: Option<Conversion>,
         client: &mut dyn TextClient,
     ) {
-        let kana = kana.unwrap_or_else(|| self.japanese_reading(false));
-        let keys = keys.unwrap_or_else(|| self.word.keys().to_owned());
+        let (kana, keys, from_english) = if let Some(c) = conversion {
+            self.word.previous_clause = c.previous;
+            (c.kana, c.keys, c.from_english)
+        } else {
+            (
+                self.japanese_reading(false),
+                self.word.keys().to_owned(),
+                self.switched_from_english_compound(),
+            )
+        };
         let forms = vec![
             ConversionCandidate::new(RomajiComposer::katakana(&kana), char_count(&kana)),
             ConversionCandidate::new(kana.clone(), char_count(&kana)),
@@ -362,7 +383,8 @@ impl InputSession {
             keys,
             candidates,
             selected: 0,
-            user_forced: false,
+            user_forced: from_english,
+            from_english,
             previous: self.word.previous_clause.take(),
         });
         self.word.keys_mut().clear();
@@ -415,6 +437,7 @@ impl InputSession {
             candidates,
             selected: 0,
             user_forced: conversion.user_forced,
+            from_english: conversion.from_english,
             previous: conversion.previous.clone(),
         })
     }
@@ -489,13 +512,7 @@ impl InputSession {
             }
 
             Key::Katakana | Key::Hiragana => {
-                self.word.previous_clause = conversion.previous;
-                self.show_kana_forms(
-                    key == Key::Katakana,
-                    Some(conversion.kana),
-                    Some(conversion.keys),
-                    client,
-                );
+                self.show_kana_forms(key == Key::Katakana, Some(conversion), client);
                 true
             }
 
@@ -506,6 +523,7 @@ impl InputSession {
                 if JapaneseSegmenter::reading_of(&conversion.keys, self.ja.segmenter.as_ref())
                     != conversion.kana
                 {
+                    self.record_conversion(&conversion);
                     client.insert_text(&conversion.kana, None);
                     self.previous_language = Some(Language::Japanese);
                     return true;
@@ -521,7 +539,12 @@ impl InputSession {
                 *self.word.keys_mut() = keys;
                 self.word.previous_clause = conversion.previous;
                 self.ja.live_cache = None;
-                self.word.force(Language::Japanese, conversion.user_forced);
+                if conversion.from_english {
+                    self.word.show_engine(Language::English);
+                    self.word.choose_reading(Language::Japanese);
+                } else {
+                    self.word.force(Language::Japanese, conversion.user_forced);
+                }
                 self.update_preview(client);
                 true
             }
@@ -549,6 +572,7 @@ impl InputSession {
         let Some(conversion) = self.ja.conversion.take() else {
             return;
         };
+        self.record_conversion(&conversion);
         let candidate = conversion.current().clone();
         if let Some(converter) = &self.ja.converter {
             converter.learn(&candidate, &conversion.kana);
@@ -572,6 +596,7 @@ impl InputSession {
                 candidates,
                 selected: 0,
                 user_forced: false,
+                from_english: false,
                 previous: Some(candidate),
             };
             let display = rest_conversion.display();
@@ -783,6 +808,8 @@ impl InputSession {
                 &DecisionContext {
                     previous_language: self.previous_language,
                     partial: false,
+                    // Don't commit a protected English prefix as Japanese (no-|down).
+                    english_hyphen: self.protects_english_hyphen(&front),
                     ..Default::default()
                 },
             );

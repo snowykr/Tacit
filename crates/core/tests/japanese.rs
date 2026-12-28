@@ -1203,6 +1203,10 @@ fn english_hyphen_compounds_keep_original_until_confirmation() {
         "git-commit",
         "--no-verify",
         "to-do-list",
+        "be-to-be",
+        "no-download",
+        "no-data",
+        "api-docs",
     ] {
         let mut r = JaRig::new(keys);
         let leading = keys.len() - keys.trim_start_matches('-').len();
@@ -1340,6 +1344,31 @@ fn hyphen_cycle_and_return_to_original_do_not_teach() {
 }
 
 #[test]
+fn hyphen_digit_boundary_uses_the_same_correction_origin_on_both_sides() {
+    for (script, expected, corrected) in [
+        ("to-do⎋1", "とーど1", true),
+        ("to-do1⎋", "とーど1", true),
+        ("to-do⎋1⎋", "to-do1", false),
+        ("to-do1⎋⎋", "to-do1", false),
+    ] {
+        let engine = make_engine(
+            Some(correction_store("hyphen-digit")),
+            &Languages::legacy(true),
+        );
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_(script);
+        assert_eq!(r.text(), expected, "{script}");
+        r.session.commit(&mut r.field);
+        assert_eq!(
+            engine.pending().get("to-do").copied(),
+            corrected.then_some(Language::Japanese),
+            "{script}"
+        );
+        assert!(engine.learned().is_empty());
+    }
+}
+
+#[test]
 fn hyphen_japanese_corrections_are_learned_for_enter_and_space() {
     for (keys, kana) in AMBIGUOUS_COMPOUNDS {
         for via_space in [false, true] {
@@ -1366,6 +1395,49 @@ fn hyphen_japanese_corrections_are_learned_for_enter_and_space() {
             r.type_(keys);
             assert_eq!(r.text(), kana);
         }
+    }
+}
+
+#[test]
+fn hyphen_candidate_cancel_keeps_the_original_correction_baseline() {
+    for (suffix, expected, corrected) in [
+        ("⎋⏎", "to-do", false),
+        ("⏎", "とーど", true),
+        (" ⏎", "とーど", true),
+    ] {
+        let engine = make_engine(
+            Some(correction_store("hyphen-cancel")),
+            &Languages::legacy(true),
+        );
+        let mut r = persistent_ja_rig(engine.clone());
+        r.type_("to-do⎋ ");
+        assert!(r.session.conversion().is_some());
+        assert!(engine.pending().is_empty());
+        r.type_("⎋");
+        r.type_(suffix);
+        assert_eq!(r.text(), expected);
+        assert_eq!(
+            engine.pending().get("to-do").copied(),
+            corrected.then_some(Language::Japanese)
+        );
+        assert!(engine.learned().is_empty());
+    }
+}
+
+#[test]
+fn hyphen_mixed_readings_can_still_split() {
+    for (keys, expected) in [
+        ("to-docachedekensaku", "とーどcacheでけんさく"),
+        ("to-dodp", "to-do에"),
+        ("to-dofmf", "to-do를"),
+        ("me-rudp", "めーる에"),
+        ("Wi-Fieh", "Wi-Fi도"),
+    ] {
+        let mut r = JaRig::new(keys);
+        r.type_(keys);
+        assert_eq!(r.text(), expected, "{keys}");
+        r.key(Key::Enter);
+        assert_eq!(r.text(), expected, "{keys}");
     }
 }
 
