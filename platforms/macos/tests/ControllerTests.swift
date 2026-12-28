@@ -2947,7 +2947,8 @@ struct ControllerTests {
                      "Space opens candidate conversion")
         let first = nativeMarkedText(client)
         precondition(first == "変換", "Space must open candidate conversion")
-        precondition(explicitCycle(client, controller), "Shift+Space is reserved during conversion")
+        precondition(press("\u{00a0}", keyCode: 49, controller: controller, client: client, modifiers: .shift),
+                     "Shift+Space is reserved even when the layout emits a nonbreaking space")
         let next = nativeMarkedText(client)
         precondition(next == "返還", "Shift+Space must advance, not cancel candidate conversion to kana")
         precondition(press("\r", keyCode: 36, controller: controller, client: client))

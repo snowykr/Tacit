@@ -494,6 +494,10 @@ class TacitController: IMKInputController {
         let mods = event.modifierFlags.intersection([.command, .control, .option, .function])
         if mods.isEmpty {
             switch event.keyCode {
+            case 49 where explicitCycle:
+                // The physical shortcut is independent of the keyboard layout's text.
+                kind = .printable
+                scalar = 0x20
             case 51: kind = .delete
             case 53: kind = .escape
             case 36, 76: kind = .enter
