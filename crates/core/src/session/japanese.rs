@@ -859,15 +859,15 @@ impl InputSession {
             if !RomajiComposer::compose(&front, false).is_clean() {
                 continue;
             }
-            let decision = self.engine.decide(
+            // Don't commit a protected English prefix as Japanese (no-|down).
+            let decision = self.engine.decide_in_session(
                 &front,
                 &DecisionContext {
                     previous_language: self.previous_language,
                     partial: false,
-                    // Don't commit a protected English prefix as Japanese (no-|down).
-                    english_hyphen: self.protects_english_hyphen(&front),
                     ..Default::default()
                 },
+                self.protects_english_hyphen(&front),
             );
             if decision.language != Language::Japanese || decision.confidence < 0.9 {
                 continue;

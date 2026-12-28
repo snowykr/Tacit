@@ -57,7 +57,6 @@ impl<'a> TextConverter<'a> {
                 partial: false,
                 after_digit: t.after_digit,
                 before_digit: t.before_digit,
-                english_hyphen: false,
             };
             let decision = self.engine.decide(&text[t.start..t.end], &ctx);
             previous = Some(decision.language.sentence_language());
@@ -103,7 +102,6 @@ impl<'a> TextConverter<'a> {
                 partial: false,
                 after_digit: tokens[i].after_digit,
                 before_digit: tokens[i].before_digit,
-                english_hyphen: false,
             };
             decisions[i] = self
                 .engine

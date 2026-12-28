@@ -127,9 +127,6 @@ pub struct DecisionContext {
     /// A digit follows the token right away (p95, v0.9.7, k8s): the letters next to it are
     /// more likely a name than Korean.
     pub before_digit: bool,
-    /// The session is still showing an English token with an internal hyphen.
-    /// A possible long vowel alone shouldn't change its reading.
-    pub english_hyphen: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +143,17 @@ pub struct Decision {
 
 pub trait DecisionEngine: Send + Sync {
     fn decide(&self, keys: &str, context: &DecisionContext) -> Decision;
+
+    /// A session can protect a visible English compound against a switch based
+    /// on a possible long vowel alone. Engines without that heuristic decide as usual.
+    fn decide_in_session(
+        &self,
+        keys: &str,
+        context: &DecisionContext,
+        _english_hyphen: bool,
+    ) -> Decision {
+        self.decide(keys, context)
+    }
 
     /// Renders `keys` in a given language regardless of what the engine would pick.
     fn render(&self, keys: &str, language: Language) -> String {
@@ -375,6 +383,17 @@ impl Default for HeuristicEngine {
 
 impl DecisionEngine for HeuristicEngine {
     fn decide(&self, keys: &str, context: &DecisionContext) -> Decision {
+        self.decide_in_session(keys, context, false)
+    }
+
+    fn decide_in_session(
+        &self,
+        keys: &str,
+        context: &DecisionContext,
+        english_hyphen: bool,
+    ) -> Decision {
+        #[cfg(not(feature = "japanese"))]
+        let _ = english_hyphen;
         let mut previous = '\0';
         let mut has_lowercase = false;
         let mut shift_overlap = false;
@@ -458,7 +477,7 @@ impl DecisionEngine for HeuristicEngine {
         // A dictionary English word may already be complete: score its Japanese reading as
         // finished too, so the preview shows what Space will commit ("to" stays to, not と).
         #[cfg(feature = "japanese")]
-        let protect = context.english_hyphen && self.english_on;
+        let protect = english_hyphen && self.english_on;
         #[cfg(feature = "japanese")]
         let j = self
             .japanese
